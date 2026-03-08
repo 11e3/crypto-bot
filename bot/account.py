@@ -134,9 +134,12 @@ class Account:
                     fill_qty = max(0.0, post_qty - float(pre_qty))
                     fill_price = float(amount) / fill_qty if fill_qty else float(fallback_price)
             if fill_qty <= 0:
-                pending_age = now - float(created_at) if isinstance(created_at, (int, float)) else 0.0
-                if pending_age >= self.PENDING_BUY_TIMEOUT_SEC or self._is_order_closed_without_fill(
-                    uuid
+                pending_age = (
+                    now - float(created_at) if isinstance(created_at, (int, float)) else 0.0
+                )
+                if (
+                    pending_age >= self.PENDING_BUY_TIMEOUT_SEC
+                    or self._is_order_closed_without_fill(uuid)
                 ):
                     self._pending_buys.pop(symbol, None)
                     self._clear_buy_block(symbol)

@@ -99,7 +99,9 @@ class DailySignals:
                 prev_range = df["high"].iloc[-2] - df["low"].iloc[-2]
 
                 if prev_range <= 0:
-                    log.warning(f"Invalid prev_range={prev_range} for {symbol} (corrupt OHLCV), skipping")
+                    log.warning(
+                        f"Invalid prev_range={prev_range} for {symbol} (corrupt OHLCV), skipping"
+                    )
                     continue
 
                 # V1.1: Entry = VBO + BTC, Exit = EMA5

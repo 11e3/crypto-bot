@@ -97,7 +97,9 @@ class VBOBot:
                     for symbol in cfg.symbols:
                         sig = sigs.get(symbol)
                         pos = account.positions.get(symbol)
-                        if not (sig and pos and sig.should_sell and not account.has_pending_buy(symbol)):
+                        if not (
+                            sig and pos and sig.should_sell and not account.has_pending_buy(symbol)
+                        ):
                             continue
                         # Skip if position was entered this session (e.g. after restart)
                         entry_dt = datetime.fromisoformat(pos.entry_time)
