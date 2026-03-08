@@ -127,14 +127,20 @@ class DailySignals:
 
     def get(self, symbol: str) -> Signal | None:
         """Get signal for symbol, recalculate if needed."""
+        trading_date = self._trading_date()
         self._refresh_if_needed()
         with self._lock:
+            if self._date != trading_date:
+                return None  # recalculation in flight — fail closed
             return self._signals.get(symbol)
 
     def all(self) -> dict[str, Signal]:
         """Get all signals, recalculate if needed."""
+        trading_date = self._trading_date()
         self._refresh_if_needed()
         with self._lock:
+            if self._date != trading_date:
+                return {}  # recalculation in flight — fail closed
             return self._signals
 
     def _refresh_if_needed(self) -> None:
