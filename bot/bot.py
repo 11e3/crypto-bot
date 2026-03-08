@@ -5,6 +5,7 @@ import contextlib
 import logging
 import os
 import signal
+import socket
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -237,22 +238,30 @@ class VBOBot:
 
     async def run(self) -> None:
         """Run bot."""
-        # Single-instance guard
+        # Single-instance guard.
+        # PID file format: "hostname:pid" — hostname distinguishes containers/hosts
+        # so that a stale file from a previous container (different hostname) is ignored.
+        my_hostname = socket.gethostname()
         if PID_PATH.exists():
             try:
-                pid = int(PID_PATH.read_text().strip())
-                os.kill(pid, 0)
-                log.error(f"Another instance is already running (PID {pid}). Exiting.")
-                send_telegram_error(
-                    f"Bot startup blocked: another instance already running (PID {pid})",
-                    key="startup:duplicate",
-                )
-                sys.exit(1)
+                stored = PID_PATH.read_text().strip()
+                stored_host, pid_str = stored.split(":", 1)
+                if stored_host == my_hostname:
+                    pid = int(pid_str)
+                    os.kill(pid, 0)
+                    log.error(f"Another instance is already running (PID {pid}). Exiting.")
+                    send_telegram_error(
+                        f"Bot startup blocked: another instance already running (PID {pid})",
+                        key="startup:duplicate",
+                    )
+                    sys.exit(1)
+                else:
+                    log.warning(f"PID file from different host ({stored_host}), overwriting")
             except (ProcessLookupError, ValueError):
                 log.warning("Stale PID file found, overwriting")
 
         PID_PATH.parent.mkdir(parents=True, exist_ok=True)
-        PID_PATH.write_text(str(os.getpid()))
+        PID_PATH.write_text(f"{my_hostname}:{os.getpid()}")
 
         self.running = True
         cfg = get_config()

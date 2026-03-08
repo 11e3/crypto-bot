@@ -286,7 +286,9 @@ class TestDailySignals:
 
         assert result == {}
 
-    def test_all_applies_retry_backoff_after_failed_recalculate(self, signals: DailySignals) -> None:
+    def test_all_applies_retry_backoff_after_failed_recalculate(
+        self, signals: DailySignals
+    ) -> None:
         """Should avoid repeated recalc attempts within backoff window."""
         signals._date = "2024-01-14"
 
@@ -300,3 +302,31 @@ class TestDailySignals:
             signals.all()
 
         assert mock_calc.call_count == 1
+
+    def test_all_returns_empty_while_recalculation_in_flight(self, signals: DailySignals) -> None:
+        """Should not serve stale previous-day signals while rollover recalc is in flight."""
+        signals._date = "2024-01-14"
+        signals._signals = {"BTC": Signal("BTC", 50000.0, can_buy=True, should_sell=False)}
+        signals._next_recalc_at = 1030.0  # another thread reserved the recalc slot
+
+        with (
+            patch.object(DailySignals, "_trading_date", return_value="2024-01-15"),
+            patch("bot.market.time.time", return_value=1000.0),  # before recalc completes
+        ):
+            result = signals.all()
+
+        assert result == {}
+
+    def test_get_returns_none_while_recalculation_in_flight(self, signals: DailySignals) -> None:
+        """Should not serve stale previous-day signal for a symbol while rollover recalc is in flight."""
+        signals._date = "2024-01-14"
+        signals._signals = {"BTC": Signal("BTC", 50000.0, can_buy=True, should_sell=False)}
+        signals._next_recalc_at = 1030.0
+
+        with (
+            patch.object(DailySignals, "_trading_date", return_value="2024-01-15"),
+            patch("bot.market.time.time", return_value=1000.0),
+        ):
+            result = signals.get("BTC")
+
+        assert result is None

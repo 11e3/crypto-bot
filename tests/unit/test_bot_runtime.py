@@ -402,18 +402,42 @@ class TestVBOBotRuntime:
 
     @pytest.mark.asyncio
     async def test_run_blocks_duplicate_instance(self, temp_dir) -> None:
-        """Should exit when another instance's PID is alive."""
+        """Should exit when another instance's PID is alive on same host."""
         bot = self._make_bot()
         pid_path = temp_dir / ".pid"
-        pid_path.write_text("99999")
+        pid_path.write_text("myhost:99999")
 
         with (
             patch("bot.bot.PID_PATH", pid_path),
+            patch("bot.bot.socket.gethostname", return_value="myhost"),
             patch("bot.bot.os.kill"),  # simulate process alive
             patch("bot.bot.send_telegram_error"),
             pytest.raises(SystemExit),
         ):
             await bot.run()
+
+    @pytest.mark.asyncio
+    async def test_run_overwrites_pid_file_from_different_host(self, temp_dir) -> None:
+        """Should overwrite PID file left by a different container/host (Docker restart case)."""
+        bot = self._make_bot()
+        bot.accounts = [MagicMock(name="acc1")]
+        bot._heartbeat = AsyncMock(return_value=None)
+        bot._daily_report_scheduler = AsyncMock(return_value=None)
+        bot._run_account = AsyncMock(return_value=None)
+        cfg = MagicMock(symbols=("BTC",), ma_short=5, btc_ma=20)
+
+        pid_path = temp_dir / ".pid"
+        pid_path.write_text("old-container-abc123:1")  # previous Docker container
+
+        with (
+            patch("bot.bot.get_config", return_value=cfg),
+            patch("bot.bot.send_telegram"),
+            patch("bot.bot.PID_PATH", pid_path),
+            patch("bot.bot.socket.gethostname", return_value="new-container-xyz789"),
+        ):
+            await bot.run()
+
+        assert not pid_path.exists()  # cleaned up in finally
 
     @pytest.mark.asyncio
     async def test_run_overwrites_stale_pid_file(self, temp_dir) -> None:
@@ -426,12 +450,13 @@ class TestVBOBotRuntime:
         cfg = MagicMock(symbols=("BTC",), ma_short=5, btc_ma=20)
 
         pid_path = temp_dir / ".pid"
-        pid_path.write_text("99999")
+        pid_path.write_text("myhost:99999")
 
         with (
             patch("bot.bot.get_config", return_value=cfg),
             patch("bot.bot.send_telegram"),
             patch("bot.bot.PID_PATH", pid_path),
+            patch("bot.bot.socket.gethostname", return_value="myhost"),
             patch("bot.bot.os.kill", side_effect=ProcessLookupError),
         ):
             await bot.run()
