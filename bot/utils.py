@@ -4,12 +4,14 @@ import logging
 import time
 import urllib.parse
 import urllib.request
+from threading import Lock
 
 from .config import get_config
 
 log = logging.getLogger("vbo")
 
 _last_error_times: dict[str, float] = {}
+_last_error_lock = Lock()
 
 
 def send_telegram(message: str) -> bool:
@@ -33,8 +35,9 @@ def send_telegram(message: str) -> bool:
 def send_telegram_error(message: str, cooldown: float = 300.0, key: str = "global") -> bool:
     """Send error notification via Telegram (keyed throttle)."""
     now = time.time()
-    last = _last_error_times.get(key, 0.0)
-    if now - last < cooldown:
-        return False
-    _last_error_times[key] = now
+    with _last_error_lock:
+        last = _last_error_times.get(key, 0.0)
+        if now - last < cooldown:
+            return False
+        _last_error_times[key] = now
     return send_telegram(f"\u26a0\ufe0f <b>ERROR</b>\n{message}")

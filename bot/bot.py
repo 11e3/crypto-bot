@@ -13,13 +13,23 @@ from pathlib import Path
 
 from .account import Account
 from .config import get_config
-from .market import DailySignals, get_price
+from .market import DailySignals, Signal, get_price
 from .utils import send_telegram, send_telegram_error
 
 log = logging.getLogger("vbo")
 DAILY_REPORT_HOUR = 9  # KST 09:00
 KST = timezone(timedelta(hours=9))
 HEARTBEAT_PATH = Path("logs/.heartbeat")
+PID_PATH = Path("logs/.pid")
+
+
+def _session_start_kst() -> datetime:
+    """Return the start of the current trading session (09:00 KST today or yesterday)."""
+    now = datetime.now(KST)
+    base = now.replace(hour=9, minute=0, second=0, microsecond=0)
+    if now.time() < dt_time(9):
+        base -= timedelta(days=1)
+    return base
 
 
 class VBOBot:
@@ -56,9 +66,17 @@ class VBOBot:
     async def _run_account(self, account: Account) -> None:
         """Trading loop for single account."""
         cfg = get_config()
+        last_trading_date: str | None = None
+        sell_checked_for_date: bool = False  # opening sell runs exactly once per day
 
         while self.running:
             try:
+                # Detect trading-day rollover (09:00 KST)
+                trading_date = DailySignals._trading_date()
+                if trading_date != last_trading_date:
+                    last_trading_date = trading_date
+                    sell_checked_for_date = False
+
                 try:
                     await asyncio.to_thread(account.reconcile_pending_buys)
                 except Exception as e:
@@ -72,17 +90,27 @@ class VBOBot:
                     await asyncio.sleep(10)
                     continue
 
-                # Sell first
-                for symbol in cfg.symbols:
-                    sig = sigs.get(symbol)
-                    if sig and account.positions.has(symbol) and sig.should_sell:
+                # Opening sell: runs ONCE per trading day (at 09:00 KST) when signals first arrive.
+                # Positions entered during the current session are never sold intra-day.
+                if not sell_checked_for_date:
+                    session_start = _session_start_kst()
+                    for symbol in cfg.symbols:
+                        sig = sigs.get(symbol)
+                        pos = account.positions.get(symbol)
+                        if not (sig and pos and sig.should_sell and not account.has_pending_buy(symbol)):
+                            continue
+                        # Skip if position was entered this session (e.g. after restart)
+                        entry_dt = datetime.fromisoformat(pos.entry_time)
+                        if entry_dt >= session_start:
+                            continue
                         await asyncio.to_thread(account.sell, symbol)
+                    sell_checked_for_date = True
 
                 # Collect buy candidates
                 buys = []
                 for symbol in cfg.symbols:
                     sig = sigs.get(symbol)
-                    can_attempt_buy = True
+                    can_attempt_buy = False
                     with contextlib.suppress(Exception):
                         can_attempt_buy = bool(account.can_attempt_buy(symbol))
                     if (
@@ -105,8 +133,14 @@ class VBOBot:
                             continue
                         qty = await asyncio.to_thread(account.balance, s)
                         price = await asyncio.to_thread(get_price, s)
-                        equity += qty * (price or 0)
-                    alloc = equity / len(cfg.symbols)
+                        if price is None:
+                            log.warning(
+                                f"[{account.name}] Price unavailable for {s} during equity calc, skipping buys"
+                            )
+                            buys.clear()
+                            break
+                        equity += qty * price
+                    alloc = equity / len(cfg.symbols) if buys else 0.0
 
                     for symbol, target in buys:
                         amount = min(alloc, cash * 0.99)
@@ -123,10 +157,9 @@ class VBOBot:
                 send_telegram_error(f"[{account.name}] Loop error: {e}", key=f"{account.name}:loop")
                 await asyncio.sleep(5)
 
-    def _daily_report(self) -> None:
+    def _daily_report(self, sigs: dict[str, Signal]) -> None:
         """Send daily status report via Telegram."""
         cfg = get_config()
-        sigs = self.signals.all()
 
         lines = ["📊 <b>Daily Report</b>", ""]
 
@@ -137,6 +170,8 @@ class VBOBot:
             if sig:
                 price = get_price(symbol) or 0
                 lines.append(f"  {symbol}: target {sig.target_price:,.0f} / now {price:,.0f}")
+            else:
+                lines.append(f"  {symbol}: (no signal)")
         lines.append("")
 
         # Accounts
@@ -189,15 +224,34 @@ class VBOBot:
             )
 
             if is_report_time and not reported_today:
-                await asyncio.to_thread(self._daily_report)
+                sigs = await asyncio.to_thread(self.signals.all)
+                await asyncio.to_thread(self._daily_report, sigs)
                 reported_today = True
-            elif now.time() >= dt_time(DAILY_REPORT_HOUR, 1):
+            elif now.time() < dt_time(DAILY_REPORT_HOUR):
+                # Reset before the report window each day
                 reported_today = False
 
             await asyncio.sleep(30)
 
     async def run(self) -> None:
         """Run bot."""
+        # Single-instance guard
+        if PID_PATH.exists():
+            try:
+                pid = int(PID_PATH.read_text().strip())
+                os.kill(pid, 0)
+                log.error(f"Another instance is already running (PID {pid}). Exiting.")
+                send_telegram_error(
+                    f"Bot startup blocked: another instance already running (PID {pid})",
+                    key="startup:duplicate",
+                )
+                sys.exit(1)
+            except (ProcessLookupError, ValueError):
+                log.warning("Stale PID file found, overwriting")
+
+        PID_PATH.parent.mkdir(parents=True, exist_ok=True)
+        PID_PATH.write_text(str(os.getpid()))
+
         self.running = True
         cfg = get_config()
 
@@ -213,11 +267,13 @@ class VBOBot:
             f"Accounts: {len(self.accounts)}"
         )
 
-        await asyncio.gather(
-            self._heartbeat(),
-            self._daily_report_scheduler(),
-            *[self._run_account(a) for a in self.accounts],
-        )
-
-        log.info("Bot stopped")
-        send_telegram("🛑 <b>VBO Bot Stopped</b>")
+        try:
+            await asyncio.gather(
+                self._heartbeat(),
+                self._daily_report_scheduler(),
+                *[self._run_account(a) for a in self.accounts],
+            )
+        finally:
+            PID_PATH.unlink(missing_ok=True)
+            log.info("Bot stopped")
+            send_telegram("🛑 <b>VBO Bot Stopped</b>")

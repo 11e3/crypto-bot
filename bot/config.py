@@ -4,15 +4,12 @@ import json as _json
 import logging
 import os
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
-from functools import lru_cache, wraps
+from functools import lru_cache
 from pathlib import Path
 from threading import Lock
-from typing import TypeVar
 
 log = logging.getLogger("vbo")
-T = TypeVar("T")
 
 
 def load_env(path: str = ".env") -> None:
@@ -32,31 +29,6 @@ def load_env(path: str = ".env") -> None:
             os.environ[key] = value
 
 
-def retry(max_attempts: int = 3, delay: float = 1.0) -> Callable:
-    """Retry decorator with exponential backoff."""
-
-    def decorator(func: Callable[..., T]) -> Callable[..., T]:
-        @wraps(func)
-        def wrapper(*args: object, **kwargs: object) -> T:
-            last_error = None
-            for attempt in range(max_attempts):
-                try:
-                    return func(*args, **kwargs)
-                except Exception as e:
-                    last_error = e
-                    if attempt < max_attempts - 1:
-                        wait = delay * (2**attempt)
-                        log.warning(
-                            f"{func.__name__} failed (attempt {attempt + 1}), retry in {wait}s: {e}"
-                        )
-                        time.sleep(wait)
-            raise last_error  # type: ignore[misc]
-
-        return wrapper
-
-    return decorator
-
-
 class RateLimiter:
     """Simple rate limiter using minimum interval between calls."""
 
@@ -70,9 +42,10 @@ class RateLimiter:
         with self._lock:
             now = time.time()
             elapsed = now - self._last_call
-            if elapsed < self._min_interval:
-                time.sleep(self._min_interval - elapsed)
-            self._last_call = time.time()
+            sleep_time = self._min_interval - elapsed if elapsed < self._min_interval else 0.0
+            self._last_call = now + sleep_time  # Reserve slot before releasing lock
+        if sleep_time > 0:
+            time.sleep(sleep_time)
 
 
 # Upbit API rate limiters (with safety margin)
@@ -113,6 +86,8 @@ class Config:
             errors.append(f"noise_ratio must be in (0, 1], got {self.noise_ratio}")
         if errors:
             raise ValueError(f"Invalid config: {'; '.join(errors)}")
+        if self.noise_ratio < 0.1 or self.noise_ratio > 0.9:
+            log.warning(f"noise_ratio={self.noise_ratio} is extreme (recommended: 0.1–0.9)")
 
 
 class JsonFormatter(logging.Formatter):

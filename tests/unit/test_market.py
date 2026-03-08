@@ -129,9 +129,9 @@ class TestDailySignals:
 
         result = signals._calculate()
 
-        assert result is True
-        assert "BTC" in signals._signals
-        assert "ETH" in signals._signals
+        assert result is not None
+        assert "BTC" in result
+        assert "ETH" in result
 
     def test_calculate_btc_data_insufficient(
         self,
@@ -139,12 +139,12 @@ class TestDailySignals:
         mock_upbit: MagicMock,
         mock_config: MagicMock,
     ) -> None:
-        """Should return False when BTC data insufficient."""
+        """Should return None when BTC data insufficient."""
         mock_upbit.get_ohlcv.return_value = None
 
         result = signals._calculate()
 
-        assert result is False
+        assert result is None
 
     def test_calculate_signal_values(
         self,
@@ -156,8 +156,9 @@ class TestDailySignals:
         """Should calculate correct target price."""
         mock_upbit.get_ohlcv.return_value = sample_ohlcv
 
-        signals._calculate()
-        signal = signals._signals.get("BTC")
+        result = signals._calculate()
+        assert result is not None
+        signal = result.get("BTC")
 
         assert signal is not None
         # target = today_open + (prev_high - prev_low) * noise_ratio
@@ -204,32 +205,32 @@ class TestDailySignals:
         assert "BTC" in result
         assert "ETH" in result
 
-    def test_calculate_returns_false_on_btc_exception(
+    def test_calculate_returns_none_on_btc_exception(
         self,
         signals: DailySignals,
         mock_upbit: MagicMock,
         mock_config: MagicMock,
     ) -> None:
-        """Should return False when BTC fetch raises exception."""
+        """Should return None when BTC fetch raises exception."""
         mock_upbit.get_ohlcv.side_effect = RuntimeError("btc api down")
 
         result = signals._calculate()
 
-        assert result is False
+        assert result is None
 
-    def test_calculate_returns_false_when_all_symbol_data_missing(
+    def test_calculate_returns_none_when_all_symbol_data_missing(
         self,
         signals: DailySignals,
         mock_upbit: MagicMock,
         mock_config: MagicMock,
         sample_ohlcv: pd.DataFrame,
     ) -> None:
-        """Should return False when no symbol signal is generated."""
+        """Should return None when no symbol signal is generated."""
         mock_upbit.get_ohlcv.side_effect = [sample_ohlcv, None, None]
 
         result = signals._calculate()
 
-        assert result is False
+        assert result is None
 
     def test_calculate_continues_on_symbol_exception(
         self,
@@ -251,8 +252,8 @@ class TestDailySignals:
 
         result = signals._calculate()
 
-        assert result is True
-        assert "BTC" in signals._signals
+        assert result is not None
+        assert "BTC" in result
 
     def test_all_does_not_recalculate_when_date_unchanged(
         self,
@@ -264,11 +265,11 @@ class TestDailySignals:
         """Should return cached signals when trading date unchanged."""
         mock_upbit.get_ohlcv.return_value = sample_ohlcv
         with patch.object(DailySignals, "_trading_date", return_value="2024-01-15"):
-            signals._calculate()
-            before = dict(signals._signals)
             result = signals.all()
+            before = dict(result)
+            result2 = signals.all()
 
-        assert result == before
+        assert result2 == before
 
     def test_all_clears_stale_signals_when_recalculate_fails(self, signals: DailySignals) -> None:
         """Should fail-closed and clear stale signals on date rollover failure."""
@@ -279,7 +280,7 @@ class TestDailySignals:
 
         with (
             patch.object(DailySignals, "_trading_date", return_value="2024-01-15"),
-            patch.object(DailySignals, "_calculate", return_value=False),
+            patch.object(DailySignals, "_calculate", return_value=None),
         ):
             result = signals.all()
 
@@ -291,10 +292,10 @@ class TestDailySignals:
 
         with (
             patch.object(DailySignals, "_trading_date", return_value="2024-01-15"),
-            patch.object(DailySignals, "_calculate", return_value=False) as mock_calc,
+            patch.object(DailySignals, "_calculate", return_value=None) as mock_calc,
             patch("bot.market.time.time") as mock_time,
         ):
-            mock_time.side_effect = [1000.0, 1005.0]
+            mock_time.side_effect = [1000.0, 1000.0, 1005.0, 1005.0]
             signals.all()
             signals.all()
 

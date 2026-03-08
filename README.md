@@ -49,8 +49,8 @@ Core logic is implemented in `bot/market.py` and `bot/bot.py`.
 | Entry target | `today_open + (prev_high - prev_low) * NOISE_RATIO` |
 | Entry filter | Previous day BTC close `> BTC_MA` |
 | Buy trigger | Current price `>= target_price` |
-| Late entry guard | Reject buy if price deviates from target by `±LATE_ENTRY_PCT` |
-| Exit signal | Previous day coin close `<= EMA(MA_SHORT)` |
+| Late entry guard | Reject buy if price is more than `+LATE_ENTRY_PCT` above target |
+| Exit signal | Previous day coin close `<= EMA(MA_SHORT)`; re-entry allowed same day if price breaks target again |
 | Capital allocation | `equity / symbol_count`; order uses `min(alloc, cash * 0.99)` |
 
 ## Runtime Behavior
@@ -146,7 +146,7 @@ logs/
 ```
 
 - `positions.json`: Only positions tracked by the bot
-- `runtime_state.json`: Runtime state including pending buys and buy cooldowns
+- `runtime_state.json`: Runtime state including pending buys, buy cooldowns, and zero-balance retry counts
 - `trades_*.csv`: Trade execution log
 
 CSV fields:
@@ -172,7 +172,7 @@ ruff check .
 mypy bot
 ```
 
-126 tests are collected via `pytest --collect-only -q`.
+127 tests are collected via `pytest --collect-only -q`.
 
 ## Emergency Liquidation Script
 

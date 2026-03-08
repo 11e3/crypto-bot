@@ -142,12 +142,13 @@ class TestAccount:
         account._api.sell_market_order.assert_called_once_with("KRW-BTC", 0.1)
         account.positions.remove.assert_called_once_with("BTC")
 
-    def test_sell_partial_fill_updates_remaining_position(self) -> None:
+    def test_sell_always_removes_position_after_fill(self) -> None:
+        """Should always remove tracked position after successful sell (no partial tracking)."""
         account = self._make_account()
         account.positions.get.return_value = Position("BTC", 0.5, 50000.0, "t")
-        account._api.get_balance.return_value = 0.1
+        account._api.get_balance.return_value = 0.5
         account._api.sell_market_order.return_value = {"uuid": "order-uuid"}
-        account._get_fill = MagicMock(return_value=(55000.0, 0.1))
+        account._get_fill = MagicMock(return_value=(55000.0, 0.5))
 
         with (
             patch("bot.account.get_price", return_value=55000.0),
@@ -157,8 +158,20 @@ class TestAccount:
             result = account.sell("BTC")
 
         assert result is True
-        account.positions.remove.assert_not_called()
-        account.positions.update_quantity.assert_called_once_with("BTC", pytest.approx(0.4))
+        account.positions.remove.assert_called_once_with("BTC")
+
+    def test_sell_removes_dust_position_without_trading(self) -> None:
+        """Should remove position and return False when balance is dust (< DUST_THRESHOLD_KRW)."""
+        account = self._make_account()
+        account.positions.get.return_value = Position("BTC", 0.00000001, 50000.0, "t")
+        account._api.get_balance.return_value = 0.00000001  # ~1.3 KRW at 130M KRW/BTC
+
+        with patch("bot.account.get_price", return_value=130_000_000.0):
+            result = account.sell("BTC")
+
+        assert result is False
+        account.positions.remove.assert_called_once_with("BTC")
+        account._api.sell_market_order.assert_not_called()
 
     def test_sell_handles_exception_and_reports(self) -> None:
         account = self._make_account()
@@ -202,12 +215,31 @@ class TestAccount:
 
     def test_get_fill_uses_order_fields_without_trades(self) -> None:
         account = self._make_account()
-        account._api.get_order.return_value = {"price": "51000", "executed_volume": "0.1"}
+        # Order must be terminal (done/cancel) to return fill data
+        account._api.get_order.return_value = {
+            "state": "done",
+            "price": "51000",
+            "executed_volume": "0.1",
+        }
 
         price, qty = account._get_fill("uuid", 50000.0)
 
         assert price == 51000.0
         assert qty == 0.1
+
+    def test_get_fill_returns_fallback_for_non_terminal_order(self) -> None:
+        account = self._make_account()
+        # Non-terminal order should not return partial fill data
+        account._api.get_order.return_value = {
+            "state": "wait",
+            "price": "51000",
+            "executed_volume": "0.05",
+        }
+
+        price, qty = account._get_fill("uuid", 50000.0)
+
+        assert price == 50000.0  # fallback
+        assert qty == 0.0  # no fill reported until terminal
 
     def test_get_fill_returns_fallback_on_error(self) -> None:
         account = self._make_account()

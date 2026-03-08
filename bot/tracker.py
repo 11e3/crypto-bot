@@ -72,26 +72,6 @@ class PositionTracker:
                 self._save()
                 log.info(f"[{self.account}] Position removed: {symbol}")
 
-    def update_quantity(self, symbol: str, qty: float) -> None:
-        """Update tracked quantity while preserving entry metadata."""
-        with self._lock:
-            pos = self._positions.get(symbol)
-            if not pos:
-                return
-            if qty <= 0:
-                del self._positions[symbol]
-                self._save()
-                log.info(f"[{self.account}] Position removed: {symbol}")
-                return
-            self._positions[symbol] = Position(
-                symbol=symbol,
-                quantity=qty,
-                entry_price=pos.entry_price,
-                entry_time=pos.entry_time,
-            )
-            self._save()
-        log.info(f"[{self.account}] Position updated: {symbol} qty={qty:.8f}")
-
     def get(self, symbol: str) -> Position | None:
         """Get position or None."""
         with self._lock:
