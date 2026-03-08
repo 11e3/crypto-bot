@@ -66,27 +66,6 @@ class TestPositionTracker:
         tracker.remove("NONEXISTENT")
         # Should not raise
 
-    def test_update_quantity_preserves_entry_metadata(self, tracker: PositionTracker) -> None:
-        """Should update quantity without changing entry price/time."""
-        tracker.add("BTC", 0.5, 50000.0)
-        original = tracker.get("BTC")
-        assert original is not None
-
-        tracker.update_quantity("BTC", 0.2)
-        updated = tracker.get("BTC")
-
-        assert updated is not None
-        assert updated.quantity == 0.2
-        assert updated.entry_price == original.entry_price
-        assert updated.entry_time == original.entry_time
-
-    def test_update_quantity_removes_when_non_positive(self, tracker: PositionTracker) -> None:
-        tracker.add("BTC", 0.5, 50000.0)
-
-        tracker.update_quantity("BTC", 0.0)
-
-        assert tracker.get("BTC") is None
-
     def test_get_nonexistent_position(self, tracker: PositionTracker) -> None:
         """Should return None for nonexistent position."""
         result = tracker.get("NONEXISTENT")

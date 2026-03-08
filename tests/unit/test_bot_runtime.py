@@ -1,12 +1,13 @@
 """Tests for runtime helpers in bot.bot."""
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from bot.bot import KST, VBOBot
 from bot.market import Signal
+from bot.tracker import Position
 
 
 class TestVBOBotRuntime:
@@ -49,6 +50,11 @@ class TestVBOBotRuntime:
         account = MagicMock()
         account.name = "acc1"
         account.positions.has.side_effect = lambda s: s == "BTC"
+        # Position entered yesterday (before current session) → eligible for sell
+        account.positions.get.side_effect = lambda s: (
+            Position("BTC", 0.1, 50000.0, "2024-01-14T10:00:00+09:00") if s == "BTC" else None
+        )
+        account.has_pending_buy.return_value = False
         account.balance.side_effect = lambda c: 100000.0 if c == "KRW" else 0.0
         account.buy.return_value = True
         account.sell.return_value = True
@@ -70,6 +76,41 @@ class TestVBOBotRuntime:
 
         account.sell.assert_called_once_with("BTC")
         account.buy.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_run_account_does_not_sell_position_entered_this_session(self) -> None:
+        """After restart, positions entered today must not be sold at opening sell check."""
+        bot = self._make_bot()
+        cfg = MagicMock(symbols=("BTC",), ORDER_DELAY_SEC=0, CHECK_INTERVAL_SEC=1)
+        bot.signals.all.return_value = {
+            "BTC": Signal("BTC", 100.0, can_buy=False, should_sell=True),
+        }
+
+        account = MagicMock()
+        account.name = "acc1"
+        account.positions.has.return_value = True
+        account.has_pending_buy.return_value = False
+        # Position entered today at 10:30 KST — same session as current
+        now_kst = datetime.now(KST)
+        today_entry = now_kst.replace(hour=10, minute=30, second=0, microsecond=0).isoformat()
+        account.positions.get.return_value = Position("BTC", 0.1, 50000.0, today_entry)
+
+        async def fake_sleep(seconds: float) -> None:
+            if seconds == 1:
+                bot.running = False
+
+        async def direct_to_thread(func, *args, **kwargs):
+            return func(*args, **kwargs)
+
+        with (
+            patch("bot.bot.get_config", return_value=cfg),
+            patch("bot.bot.get_price", return_value=50.0),
+            patch("bot.bot.asyncio.sleep", new=AsyncMock(side_effect=fake_sleep)),
+            patch("bot.bot.asyncio.to_thread", new=AsyncMock(side_effect=direct_to_thread)),
+        ):
+            await bot._run_account(account)
+
+        account.sell.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_run_account_skips_buy_when_price_below_target(self) -> None:
@@ -214,9 +255,7 @@ class TestVBOBotRuntime:
         account.balance.side_effect = lambda symbol: 100000.0 if symbol == "KRW" else 0.1
         account.positions.get.return_value = MagicMock(entry_price=50000.0)
         bot.accounts = [account]
-        bot.signals.all.return_value = {
-            "BTC": Signal(symbol="BTC", target_price=52000.0, can_buy=True, should_sell=False)
-        }
+        sigs = {"BTC": Signal(symbol="BTC", target_price=52000.0, can_buy=True, should_sell=False)}
 
         cfg = MagicMock(symbols=("BTC",))
 
@@ -225,7 +264,7 @@ class TestVBOBotRuntime:
             patch("bot.bot.get_price", return_value=55000.0),
             patch("bot.bot.send_telegram") as mock_send,
         ):
-            bot._daily_report()
+            bot._daily_report(sigs)
 
         assert mock_send.called
         msg = mock_send.call_args[0][0]
@@ -239,14 +278,14 @@ class TestVBOBotRuntime:
         account.balance.return_value = 100000.0
         account.positions.get.return_value = None
         bot.accounts = [account]
-        bot.signals.all.return_value = {}
+        sigs: dict = {}
         cfg = MagicMock(symbols=("BTC", "ETH"))
 
         with (
             patch("bot.bot.get_config", return_value=cfg),
             patch("bot.bot.send_telegram") as mock_send,
         ):
-            bot._daily_report()
+            bot._daily_report(sigs)
 
         msg = mock_send.call_args[0][0]
         assert "Positions: None" in msg
@@ -344,7 +383,7 @@ class TestVBOBotRuntime:
         bot._daily_report.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_run_sends_start_and_stop_notifications(self) -> None:
+    async def test_run_sends_start_and_stop_notifications(self, temp_dir) -> None:
         bot = self._make_bot()
         bot.accounts = [MagicMock(name="acc1")]
         bot._heartbeat = AsyncMock(return_value=None)
@@ -355,10 +394,70 @@ class TestVBOBotRuntime:
         with (
             patch("bot.bot.get_config", return_value=cfg),
             patch("bot.bot.send_telegram") as mock_send,
+            patch("bot.bot.PID_PATH", temp_dir / ".pid"),
         ):
             await bot.run()
 
         assert mock_send.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_run_blocks_duplicate_instance(self, temp_dir) -> None:
+        """Should exit when another instance's PID is alive."""
+        bot = self._make_bot()
+        pid_path = temp_dir / ".pid"
+        pid_path.write_text("99999")
+
+        with (
+            patch("bot.bot.PID_PATH", pid_path),
+            patch("bot.bot.os.kill"),  # simulate process alive
+            patch("bot.bot.send_telegram_error"),
+            pytest.raises(SystemExit),
+        ):
+            await bot.run()
+
+    @pytest.mark.asyncio
+    async def test_run_overwrites_stale_pid_file(self, temp_dir) -> None:
+        """Should overwrite PID file when referenced process is dead."""
+        bot = self._make_bot()
+        bot.accounts = [MagicMock(name="acc1")]
+        bot._heartbeat = AsyncMock(return_value=None)
+        bot._daily_report_scheduler = AsyncMock(return_value=None)
+        bot._run_account = AsyncMock(return_value=None)
+        cfg = MagicMock(symbols=("BTC",), ma_short=5, btc_ma=20)
+
+        pid_path = temp_dir / ".pid"
+        pid_path.write_text("99999")
+
+        with (
+            patch("bot.bot.get_config", return_value=cfg),
+            patch("bot.bot.send_telegram"),
+            patch("bot.bot.PID_PATH", pid_path),
+            patch("bot.bot.os.kill", side_effect=ProcessLookupError),
+        ):
+            await bot.run()
+
+        assert not pid_path.exists()  # cleaned up in finally
+
+    @pytest.mark.asyncio
+    async def test_run_cleans_up_pid_on_stop(self, temp_dir) -> None:
+        """PID file must be removed after bot stops."""
+        bot = self._make_bot()
+        bot.accounts = [MagicMock(name="acc1")]
+        bot._heartbeat = AsyncMock(return_value=None)
+        bot._daily_report_scheduler = AsyncMock(return_value=None)
+        bot._run_account = AsyncMock(return_value=None)
+        cfg = MagicMock(symbols=("BTC",), ma_short=5, btc_ma=20)
+
+        pid_path = temp_dir / ".pid"
+
+        with (
+            patch("bot.bot.get_config", return_value=cfg),
+            patch("bot.bot.send_telegram"),
+            patch("bot.bot.PID_PATH", pid_path),
+        ):
+            await bot.run()
+
+        assert not pid_path.exists()
 
     def test_init_sets_signal_handlers(self) -> None:
         with (

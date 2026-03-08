@@ -22,6 +22,7 @@ class Account:
     ZERO_BALANCE_RETRY_LIMIT = 3
     BUY_RETRY_COOLDOWN_SEC = 300.0
     PENDING_BUY_TIMEOUT_SEC = 1800.0
+    DUST_THRESHOLD_KRW = 1000.0  # residual below this is treated as dust after sell
 
     def __init__(self, name: str, access_key: str, secret_key: str):
         self.name = name
@@ -41,6 +42,10 @@ class Account:
             return False
         return time.time() >= self._buy_block_until.get(symbol, 0.0)
 
+    def has_pending_buy(self, symbol: str) -> bool:
+        """Return True if there is an unresolved pending buy for this symbol."""
+        return symbol in self._pending_buys
+
     def _load_runtime_state(self) -> None:
         if not self._state_path.exists():
             return
@@ -48,6 +53,7 @@ class Account:
             data = json.loads(self._state_path.read_text())
             block = data.get("buy_block_until", {})
             pending = data.get("pending_buys", {})
+            zero_counts = data.get("zero_balance_counts", {})
             if isinstance(block, dict):
                 self._buy_block_until = {
                     str(k): float(v) for k, v in block.items() if isinstance(v, (int, float))
@@ -76,6 +82,10 @@ class Account:
                         "created_at": float(created_at),
                     }
                 self._pending_buys = clean
+            if isinstance(zero_counts, dict):
+                self._zero_balance_counts = {
+                    str(k): int(v) for k, v in zero_counts.items() if isinstance(v, int)
+                }
         except Exception as e:
             log.warning(f"[{self.name}] Runtime state load failed: {e}")
 
@@ -84,6 +94,7 @@ class Account:
             payload = {
                 "buy_block_until": self._buy_block_until,
                 "pending_buys": self._pending_buys,
+                "zero_balance_counts": self._zero_balance_counts,
             }
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._state_path.with_suffix(".json.tmp")
@@ -123,9 +134,12 @@ class Account:
                     fill_qty = max(0.0, post_qty - float(pre_qty))
                     fill_price = float(amount) / fill_qty if fill_qty else float(fallback_price)
             if fill_qty <= 0:
-                pending_age = now - float(created_at) if isinstance(created_at, (int, float)) else 0.0
-                if pending_age >= self.PENDING_BUY_TIMEOUT_SEC or self._is_order_closed_without_fill(
-                    uuid
+                pending_age = (
+                    now - float(created_at) if isinstance(created_at, (int, float)) else 0.0
+                )
+                if (
+                    pending_age >= self.PENDING_BUY_TIMEOUT_SEC
+                    or self._is_order_closed_without_fill(uuid)
                 ):
                     self._pending_buys.pop(symbol, None)
                     self._clear_buy_block(symbol)
@@ -180,14 +194,14 @@ class Account:
         try:
             order_limiter.wait()
             bal = self._api.get_balance(currency)
-            return float(bal) if bal else 0.0
+            return float(bal) if bal is not None else 0.0
         except Exception as e:
             if log_error:
                 log.error(f"[{self.name}] Balance error ({currency}): {e}")
             return None
 
     def _get_fill(self, uuid: str, fallback: float) -> tuple[float, float]:
-        """Get fill price and quantity from order."""
+        """Get fill price and quantity from a terminal order. Returns (fallback, 0) for non-terminal orders."""
         try:
             order_limiter.wait()
             info = self._api.get_order(uuid)
@@ -197,7 +211,10 @@ class Account:
                     krw = sum(float(t["funds"]) for t in trades)
                     qty = sum(float(t["volume"]) for t in trades)
                     return (krw / qty if qty else fallback), qty
-            return float(info.get("price", fallback)), float(info.get("executed_volume", 0))
+                executed = float(info.get("executed_volume", 0) or 0)
+                return float(info.get("price", fallback)), executed
+            # Order not yet terminal — do not trust partial executed_volume
+            return fallback, 0.0
         except Exception:
             return fallback, 0.0
 
@@ -216,11 +233,11 @@ class Account:
                 return False
             pre_qty = self._get_balance_value(symbol, log_error=False)
 
-            # Late entry check
+            # Late entry check: only reject if price is too far ABOVE target
             diff = (price / target - 1) * 100
-            if abs(diff) > cfg.LATE_ENTRY_PCT:
+            if diff > cfg.LATE_ENTRY_PCT:
                 log.info(
-                    f"[{self.name}] {symbol}: price {price:,.0f} not near target {target:,.0f} ({diff:+.1f}%)"
+                    f"[{self.name}] {symbol}: price {price:,.0f} too far above target {target:,.0f} ({diff:+.1f}%)"
                 )
                 return False
 
@@ -229,13 +246,23 @@ class Account:
             if not result:
                 return False
 
+            order_uuid = result.get("uuid") if isinstance(result, dict) else None
+            if not isinstance(order_uuid, str) or not order_uuid:
+                log.error(f"[{self.name}] Buy order for {symbol} returned no uuid")
+                send_telegram_error(
+                    f"[{self.name}] Buy order missing uuid {symbol}",
+                    key=f"{self.name}:buy-uuid:{symbol}",
+                )
+                self._set_buy_block(symbol)
+                return False
+
             time.sleep(0.5)
-            fill_price, fill_qty = self._get_fill(result.get("uuid"), price)
+            fill_price, fill_qty = self._get_fill(order_uuid, price)
             for _ in range(2):
                 if fill_qty > 0:
                     break
                 time.sleep(0.5)
-                fill_price, fill_qty = self._get_fill(result.get("uuid"), price)
+                fill_price, fill_qty = self._get_fill(order_uuid, price)
             if fill_qty <= 0:
                 post_qty = self._get_balance_value(symbol, log_error=False)
                 if pre_qty is not None and post_qty is not None:
@@ -244,16 +271,14 @@ class Account:
                     fill_price = amount / fill_qty if fill_qty else price
 
             if fill_qty <= 0:
-                order_uuid = result.get("uuid") if isinstance(result, dict) else None
-                if isinstance(order_uuid, str) and order_uuid:
-                    self._pending_buys[symbol] = {
-                        "uuid": order_uuid,
-                        "amount": amount,
-                        "fallback_price": price,
-                        "pre_qty": pre_qty,
-                        "created_at": time.time(),
-                    }
-                    self._save_runtime_state()
+                self._pending_buys[symbol] = {
+                    "uuid": order_uuid,
+                    "amount": amount,
+                    "fallback_price": price,
+                    "pre_qty": pre_qty,
+                    "created_at": time.time(),
+                }
+                self._save_runtime_state()
                 send_telegram_error(
                     f"[{self.name}] Buy filled but quantity unresolved {symbol}",
                     key=f"{self.name}:buy-fill:{symbol}",
@@ -301,12 +326,14 @@ class Account:
         if balance_qty <= 0:
             zero_count = self._zero_balance_counts.get(symbol, 0) + 1
             self._zero_balance_counts[symbol] = zero_count
+            self._save_runtime_state()
             if zero_count >= self.ZERO_BALANCE_RETRY_LIMIT:
                 log.warning(
                     f"[{self.name}] {symbol} balance stayed zero ({zero_count}x), removing tracked position"
                 )
                 self.positions.remove(symbol)
                 self._zero_balance_counts.pop(symbol, None)
+                self._save_runtime_state()
                 return False
 
             log.warning(
@@ -319,9 +346,19 @@ class Account:
             return False
         self._zero_balance_counts.pop(symbol, None)
 
+        # Dust guard: balance too small to sell (exchange rounding residual)
+        price_now = get_price(symbol) or pos.entry_price
+        if balance_qty * price_now < self.DUST_THRESHOLD_KRW:
+            log.warning(
+                f"[{self.name}] {symbol} balance is dust ({balance_qty:.8f} ≈ {balance_qty * price_now:.0f} KRW), removing position"
+            )
+            self.positions.remove(symbol)
+            self._zero_balance_counts.pop(symbol, None)
+            return False
+
         try:
             ticker = f"KRW-{symbol}"
-            price = get_price(symbol) or pos.entry_price
+            price = price_now  # already fetched above for dust guard
 
             # Only liquidate bot-tracked quantity, not full wallet balance.
             qty = min(balance_qty, pos.quantity)
@@ -333,8 +370,17 @@ class Account:
             if not result:
                 return False
 
+            order_uuid = result.get("uuid") if isinstance(result, dict) else None
+            if not isinstance(order_uuid, str) or not order_uuid:
+                log.error(f"[{self.name}] Sell order for {symbol} returned no uuid")
+                send_telegram_error(
+                    f"[{self.name}] Sell order missing uuid {symbol}",
+                    key=f"{self.name}:sell-uuid:{symbol}",
+                )
+                return False
+
             time.sleep(0.5)
-            fill_price, fill_qty = self._get_fill(result.get("uuid"), price)
+            fill_price, fill_qty = self._get_fill(order_uuid, price)
             filled_qty = min(qty, fill_qty) if fill_qty > 0 else 0.0
             if filled_qty <= 0:
                 post_qty = self._get_balance_value(symbol, log_error=False)
@@ -351,11 +397,9 @@ class Account:
             pnl_pct = (fill_price / pos.entry_price - 1) * 100 if pos.entry_price else 0
             pnl_krw = (fill_price - pos.entry_price) * filled_qty if pos.entry_price else 0
 
-            remaining_qty = max(0.0, pos.quantity - filled_qty)
-            if remaining_qty <= 0:
-                self.positions.remove(symbol)
-            else:
-                self.positions.update_quantity(symbol, remaining_qty)
+            # Always remove: VBO sells the full tracked position.
+            # Any residual below DUST_THRESHOLD_KRW is exchange rounding and ignored.
+            self.positions.remove(symbol)
             self._zero_balance_counts.pop(symbol, None)
             self._logger.log(
                 Trade.sell(

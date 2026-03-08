@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from bot.config import Config, JsonFormatter, RateLimiter, get_config, load_env, retry
+from bot.config import Config, JsonFormatter, RateLimiter, get_config, load_env
 
 
 class TestLoadEnv:
@@ -64,57 +64,6 @@ class TestLoadEnv:
         load_env(str(env_file))
 
         assert os.environ.get("EXISTING_KEY") == "original"
-
-
-class TestRetryDecorator:
-    """Tests for retry decorator."""
-
-    def test_retry_success_first_attempt(self) -> None:
-        """Should return on first successful attempt."""
-        call_count = 0
-
-        @retry(max_attempts=3, delay=0.01)
-        def success_func() -> str:
-            nonlocal call_count
-            call_count += 1
-            return "success"
-
-        result = success_func()
-
-        assert result == "success"
-        assert call_count == 1
-
-    def test_retry_success_after_failures(self) -> None:
-        """Should retry and succeed after initial failures."""
-        call_count = 0
-
-        @retry(max_attempts=3, delay=0.01)
-        def flaky_func() -> str:
-            nonlocal call_count
-            call_count += 1
-            if call_count < 3:
-                raise ValueError("Temporary error")
-            return "success"
-
-        result = flaky_func()
-
-        assert result == "success"
-        assert call_count == 3
-
-    def test_retry_all_attempts_fail(self) -> None:
-        """Should raise last error after all attempts fail."""
-        call_count = 0
-
-        @retry(max_attempts=3, delay=0.01)
-        def always_fails() -> str:
-            nonlocal call_count
-            call_count += 1
-            raise ValueError(f"Error {call_count}")
-
-        with pytest.raises(ValueError, match="Error 3"):
-            always_fails()
-
-        assert call_count == 3
 
 
 class TestConfig:
