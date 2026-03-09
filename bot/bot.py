@@ -113,9 +113,7 @@ class VBOBot:
                 buys = []
                 for symbol in cfg.symbols:
                     sig = sigs.get(symbol)
-                    can_attempt_buy = False
-                    with contextlib.suppress(Exception):
-                        can_attempt_buy = bool(account.can_attempt_buy(symbol))
+                    can_attempt_buy = account.can_attempt_buy(symbol)
                     if (
                         not sig
                         or not sig.can_buy
@@ -175,6 +173,19 @@ class VBOBot:
                 lines.append(f"  {symbol}: target {sig.target_price:,.0f} / now {price:,.0f}")
             else:
                 lines.append(f"  {symbol}: (no signal)")
+
+        # Entry/exit conditions (derived from first symbol's signal for BTC filter)
+        any_sig = next((sigs[s] for s in cfg.symbols if s in sigs), None)
+        if any_sig:
+            entry_flag = "✅" if any_sig.can_buy else "❌"
+            lines.append("")
+            lines.append("<b>Conditions:</b>")
+            lines.append(f"  Entry (BTC MA{cfg.btc_ma}): {entry_flag}")
+            for symbol in cfg.symbols:
+                sig = sigs.get(symbol)
+                if sig:
+                    exit_flag = "🔴 sell" if sig.should_sell else "🟢 hold"
+                    lines.append(f"  Exit {symbol} (EMA{cfg.ma_short}): {exit_flag}")
         lines.append("")
 
         # Accounts
@@ -248,16 +259,24 @@ class VBOBot:
                 stored_host, pid_str = stored.split(":", 1)
                 if stored_host == my_hostname:
                     pid = int(pid_str)
-                    os.kill(pid, 0)
-                    log.error(f"Another instance is already running (PID {pid}). Exiting.")
-                    send_telegram_error(
-                        f"Bot startup blocked: another instance already running (PID {pid})",
-                        key="startup:duplicate",
-                    )
-                    sys.exit(1)
+                    alive = True
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                    except PermissionError:
+                        pass  # process exists but owned by another user
+                    if alive:
+                        log.error(f"Another instance is already running (PID {pid}). Exiting.")
+                        send_telegram_error(
+                            f"Bot startup blocked: another instance already running (PID {pid})",
+                            key="startup:duplicate",
+                        )
+                        sys.exit(1)
+                    log.warning("Stale PID file found, overwriting")
                 else:
                     log.warning(f"PID file from different host ({stored_host}), overwriting")
-            except (ProcessLookupError, ValueError):
+            except ValueError:
                 log.warning("Stale PID file found, overwriting")
 
         PID_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -277,6 +296,14 @@ class VBOBot:
             f"Symbols: {', '.join(cfg.symbols)}\n"
             f"Accounts: {len(self.accounts)}"
         )
+
+        # Send daily report on startup so operators see current state immediately
+        try:
+            sigs = await asyncio.to_thread(self.signals.all)
+            if sigs:
+                await asyncio.to_thread(self._daily_report, sigs)
+        except Exception as e:
+            log.warning(f"Startup report failed: {e}")
 
         try:
             await asyncio.gather(

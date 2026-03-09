@@ -257,7 +257,7 @@ class TestVBOBotRuntime:
         bot.accounts = [account]
         sigs = {"BTC": Signal(symbol="BTC", target_price=52000.0, can_buy=True, should_sell=False)}
 
-        cfg = MagicMock(symbols=("BTC",))
+        cfg = MagicMock(symbols=("BTC",), ma_short=5, btc_ma=20)
 
         with (
             patch("bot.bot.get_config", return_value=cfg),
@@ -270,6 +270,9 @@ class TestVBOBotRuntime:
         msg = mock_send.call_args[0][0]
         assert "Daily Report" in msg
         assert "BTC" in msg
+        assert "Conditions:" in msg
+        assert "Entry (BTC MA20):" in msg
+        assert "Exit BTC (EMA5):" in msg
 
     def test_daily_report_handles_empty_positions(self) -> None:
         bot = self._make_bot()
@@ -279,7 +282,7 @@ class TestVBOBotRuntime:
         account.positions.get.return_value = None
         bot.accounts = [account]
         sigs: dict = {}
-        cfg = MagicMock(symbols=("BTC", "ETH"))
+        cfg = MagicMock(symbols=("BTC", "ETH"), ma_short=5, btc_ma=20)
 
         with (
             patch("bot.bot.get_config", return_value=cfg),
@@ -289,6 +292,7 @@ class TestVBOBotRuntime:
 
         msg = mock_send.call_args[0][0]
         assert "Positions: None" in msg
+        assert "Conditions:" not in msg  # no signals → no conditions
 
     @pytest.mark.asyncio
     async def test_heartbeat_writes_once(self, temp_dir) -> None:
@@ -383,12 +387,15 @@ class TestVBOBotRuntime:
         bot._daily_report.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_run_sends_start_and_stop_notifications(self, temp_dir) -> None:
+    async def test_run_sends_start_report_and_stop_notifications(self, temp_dir) -> None:
         bot = self._make_bot()
         bot.accounts = [MagicMock(name="acc1")]
         bot._heartbeat = AsyncMock(return_value=None)
         bot._daily_report_scheduler = AsyncMock(return_value=None)
         bot._run_account = AsyncMock(return_value=None)
+        bot._daily_report = MagicMock()
+        sigs = {"BTC": Signal("BTC", 100.0, can_buy=True, should_sell=False)}
+        bot.signals.all.return_value = sigs
         cfg = MagicMock(symbols=("BTC",), ma_short=5, btc_ma=20)
 
         with (
@@ -398,7 +405,10 @@ class TestVBOBotRuntime:
         ):
             await bot.run()
 
+        # start + stop notifications
         assert mock_send.call_count == 2
+        # startup daily report
+        bot._daily_report.assert_called_once_with(sigs)
 
     @pytest.mark.asyncio
     async def test_run_blocks_duplicate_instance(self, temp_dir) -> None:
