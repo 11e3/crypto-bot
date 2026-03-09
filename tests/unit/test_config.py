@@ -55,6 +55,24 @@ class TestLoadEnv:
 
         assert os.environ.get("INLINE_KEY") == "value"
 
+    def test_load_env_handles_escaped_quotes(self, temp_dir: Path) -> None:
+        """Should handle escaped quotes inside quoted values."""
+        env_file = temp_dir / ".env"
+        env_file.write_text('ESCAPED_KEY="ab\\"cd"\n')
+
+        load_env(str(env_file))
+
+        assert os.environ.get("ESCAPED_KEY") == 'ab"cd'
+
+    def test_load_env_quoted_value_with_hash(self, temp_dir: Path) -> None:
+        """Should preserve hash inside quoted values."""
+        env_file = temp_dir / ".env"
+        env_file.write_text('HASH_KEY="value # not a comment"\n')
+
+        load_env(str(env_file))
+
+        assert os.environ.get("HASH_KEY") == "value # not a comment"
+
     def test_load_env_does_not_override_existing(self, temp_dir: Path) -> None:
         """Should not override existing environment variables."""
         os.environ["EXISTING_KEY"] = "original"
