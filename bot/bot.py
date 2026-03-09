@@ -291,6 +291,14 @@ class VBOBot:
             f"Accounts: {len(self.accounts)}"
         )
 
+        # Send daily report on startup so operators see current state immediately
+        try:
+            sigs = self.signals.all()
+            if sigs:
+                self._daily_report(sigs)
+        except Exception as e:
+            log.warning(f"Startup report failed: {e}")
+
         try:
             await asyncio.gather(
                 self._heartbeat(),
