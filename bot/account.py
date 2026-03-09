@@ -165,7 +165,8 @@ class Account:
         try:
             order_limiter.wait()
             info = self._api.get_order(uuid)
-        except Exception:
+        except Exception as e:
+            log.warning(f"[{self.name}] Order status check failed for {uuid}: {e}")
             return False
         if not isinstance(info, dict):
             return False
@@ -181,7 +182,8 @@ class Account:
                 return qty <= 0
             executed = float(info.get("executed_volume", 0) or 0)
             return executed <= 0
-        except Exception:
+        except Exception as e:
+            log.warning(f"[{self.name}] Order fill check failed for {uuid}: {e}")
             return False
 
     def balance(self, currency: str = "KRW") -> float:
@@ -208,14 +210,15 @@ class Account:
             if info and info.get("state") in ("done", "cancel"):
                 trades = info.get("trades", [])
                 if trades:
-                    krw = sum(float(t["funds"]) for t in trades)
-                    qty = sum(float(t["volume"]) for t in trades)
+                    krw = sum(float(t.get("funds", 0) or 0) for t in trades if isinstance(t, dict))
+                    qty = sum(float(t.get("volume", 0) or 0) for t in trades if isinstance(t, dict))
                     return (krw / qty if qty else fallback), qty
                 executed = float(info.get("executed_volume", 0) or 0)
                 return float(info.get("price", fallback)), executed
             # Order not yet terminal — do not trust partial executed_volume
             return fallback, 0.0
-        except Exception:
+        except Exception as e:
+            log.warning(f"[{self.name}] _get_fill failed for {uuid}: {e}")
             return fallback, 0.0
 
     def buy(self, symbol: str, target: float, amount: float) -> bool:

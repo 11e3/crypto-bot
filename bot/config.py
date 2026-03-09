@@ -24,7 +24,13 @@ def load_env(path: str = ".env") -> None:
             continue
         key, _, value = line.partition("=")
         key = key.strip()
-        value = value.split("#")[0].strip().strip("\"'")
+        value = value.strip()
+        if value and value[0] in ('"', "'"):
+            quote = value[0]
+            end = value.find(quote, 1)
+            value = value[1:end] if end != -1 else value[1:].split("#")[0].strip()
+        else:
+            value = value.split("#")[0].strip()
         if key and key not in os.environ:
             os.environ[key] = value
 
