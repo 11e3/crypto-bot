@@ -50,11 +50,17 @@ def liquidate_account(_name: str, api: pyupbit.Upbit) -> float:
         return 0.0
 
     for bal in balances:
-        currency = bal["currency"]
-        if currency == "KRW":
+        if not isinstance(bal, dict):
+            continue
+        currency = bal.get("currency")
+        if not currency or currency == "KRW":
             continue
 
-        amount = float(bal["balance"])
+        try:
+            amount = float(bal.get("balance", 0) or 0)
+        except (TypeError, ValueError):
+            print(f"  {currency}: invalid balance, skip")
+            continue
         if amount <= 0:
             continue
 
@@ -77,8 +83,12 @@ def liquidate_account(_name: str, api: pyupbit.Upbit) -> float:
             total += value
         else:
             print(f"  {currency}: selling {amount:.8f} @ {price:,.0f}...", end=" ")
-            result = api.sell_market_order(ticker, amount)
-            if result and "uuid" in result:
+            try:
+                result = api.sell_market_order(ticker, amount)
+            except Exception as e:
+                print(f"ERROR: {e}")
+                continue
+            if result and isinstance(result, dict) and "uuid" in result:
                 print("OK")
                 total += value
             else:

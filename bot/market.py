@@ -141,7 +141,7 @@ class DailySignals:
         with self._lock:
             if self._date != trading_date:
                 return {}  # recalculation in flight — fail closed
-            return self._signals
+            return dict(self._signals)
 
     def _refresh_if_needed(self) -> None:
         trading_date = self._trading_date()
