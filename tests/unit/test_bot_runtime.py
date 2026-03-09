@@ -387,12 +387,15 @@ class TestVBOBotRuntime:
         bot._daily_report.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_run_sends_start_and_stop_notifications(self, temp_dir) -> None:
+    async def test_run_sends_start_report_and_stop_notifications(self, temp_dir) -> None:
         bot = self._make_bot()
         bot.accounts = [MagicMock(name="acc1")]
         bot._heartbeat = AsyncMock(return_value=None)
         bot._daily_report_scheduler = AsyncMock(return_value=None)
         bot._run_account = AsyncMock(return_value=None)
+        bot._daily_report = MagicMock()
+        sigs = {"BTC": Signal("BTC", 100.0, can_buy=True, should_sell=False)}
+        bot.signals.all.return_value = sigs
         cfg = MagicMock(symbols=("BTC",), ma_short=5, btc_ma=20)
 
         with (
@@ -402,7 +405,10 @@ class TestVBOBotRuntime:
         ):
             await bot.run()
 
+        # start + stop notifications
         assert mock_send.call_count == 2
+        # startup daily report
+        bot._daily_report.assert_called_once_with(sigs)
 
     @pytest.mark.asyncio
     async def test_run_blocks_duplicate_instance(self, temp_dir) -> None:
