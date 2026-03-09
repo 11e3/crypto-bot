@@ -175,6 +175,19 @@ class VBOBot:
                 lines.append(f"  {symbol}: target {sig.target_price:,.0f} / now {price:,.0f}")
             else:
                 lines.append(f"  {symbol}: (no signal)")
+
+        # Entry/exit conditions (derived from first symbol's signal for BTC filter)
+        any_sig = next((sigs[s] for s in cfg.symbols if s in sigs), None)
+        if any_sig:
+            entry_flag = "✅" if any_sig.can_buy else "❌"
+            lines.append("")
+            lines.append(f"<b>Conditions:</b>")
+            lines.append(f"  Entry (BTC MA{cfg.btc_ma}): {entry_flag}")
+            for symbol in cfg.symbols:
+                sig = sigs.get(symbol)
+                if sig:
+                    exit_flag = "🔴 sell" if sig.should_sell else "🟢 hold"
+                    lines.append(f"  Exit {symbol} (EMA{cfg.ma_short}): {exit_flag}")
         lines.append("")
 
         # Accounts
