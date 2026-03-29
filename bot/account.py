@@ -84,7 +84,7 @@ class Account:
                 self._pending_buys = clean
             if isinstance(zero_counts, dict):
                 self._zero_balance_counts = {
-                    str(k): int(v) for k, v in zero_counts.items() if isinstance(v, int)
+                    str(k): int(v) for k, v in zero_counts.items() if isinstance(v, (int, float))
                 }
         except Exception as e:
             log.warning(f"[{self.name}] Runtime state load failed: {e}")
@@ -385,14 +385,30 @@ class Account:
             time.sleep(0.5)
             fill_price, fill_qty = self._get_fill(order_uuid, price)
             filled_qty = min(qty, fill_qty) if fill_qty > 0 else 0.0
+            # Retry loop (matching buy path) — exchange may need time to settle
+            for _ in range(2):
+                if filled_qty > 0:
+                    break
+                time.sleep(0.5)
+                fill_price, fill_qty = self._get_fill(order_uuid, price)
+                filled_qty = min(qty, fill_qty) if fill_qty > 0 else 0.0
             if filled_qty <= 0:
                 post_qty = self._get_balance_value(symbol, log_error=False)
                 if post_qty is not None:
                     filled_qty = max(0.0, balance_qty - post_qty)
 
             if filled_qty <= 0:
+                # Order was submitted and accepted (we have a uuid).
+                # Remove position to prevent double-sell on next loop tick.
+                # If the sell truly didn't execute, the balance will remain
+                # and the position is already gone — safer than retrying.
+                log.warning(
+                    f"[{self.name}] Sell fill unresolved for {symbol}, removing position to prevent double-sell"
+                )
+                self.positions.remove(symbol)
+                self._zero_balance_counts.pop(symbol, None)
                 send_telegram_error(
-                    f"[{self.name}] Sell filled qty unresolved {symbol}",
+                    f"[{self.name}] Sell filled qty unresolved {symbol} — position removed",
                     key=f"{self.name}:sell-fill:{symbol}",
                 )
                 return False

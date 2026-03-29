@@ -36,7 +36,11 @@ def load_env(path: str = ".env") -> None:
                     break
                 else:
                     i += 1
-            value = value[1:i].replace('\\' + quote, quote) if i < len(value) else value[1:].split("#")[0].strip()
+            if i < len(value):
+                value = value[1:i].replace('\\' + quote, quote)
+            else:
+                log.warning(f"Unclosed quote in .env for key '{key}', value may be truncated")
+                value = value[1:].split("#")[0].strip()
         else:
             value = value.split("#")[0].strip()
         if key and key not in os.environ:

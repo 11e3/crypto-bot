@@ -46,13 +46,18 @@ class VBOBot:
 
     def _load_accounts(self) -> None:
         """Load accounts from env (ACCOUNT_N_NAME/ACCESS_KEY/SECRET_KEY)."""
+        consecutive_empty = 0
         for i in range(1, 100):
             name = os.getenv(f"ACCOUNT_{i}_NAME")
             key = os.getenv(f"ACCOUNT_{i}_ACCESS_KEY")
             secret = os.getenv(f"ACCOUNT_{i}_SECRET_KEY")
 
             if not any([name, key, secret]):
+                consecutive_empty += 1
+                if consecutive_empty >= 3:
+                    break
                 continue
+            consecutive_empty = 0
             if not all([name, key, secret]):
                 log.warning(f"Skipping ACCOUNT_{i}: incomplete credentials")
                 continue
@@ -104,6 +109,8 @@ class VBOBot:
                             continue
                         # Skip if position was entered this session (e.g. after restart)
                         entry_dt = datetime.fromisoformat(pos.entry_time)
+                        if entry_dt.tzinfo is None:
+                            entry_dt = entry_dt.replace(tzinfo=KST)
                         if entry_dt >= session_start:
                             continue
                         await asyncio.to_thread(account.sell, symbol)
@@ -130,9 +137,10 @@ class VBOBot:
                     cash = await asyncio.to_thread(account.balance, "KRW")
                     equity = cash
                     for s in cfg.symbols:
-                        if not account.positions.has(s):
+                        pos = account.positions.get(s)
+                        if not pos:
                             continue
-                        qty = await asyncio.to_thread(account.balance, s)
+                        qty = pos.quantity  # bot-tracked, not full wallet balance
                         price = await asyncio.to_thread(get_price, s)
                         if price is None:
                             log.warning(

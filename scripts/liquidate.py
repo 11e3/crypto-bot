@@ -23,12 +23,17 @@ DRY_RUN = "--execute" not in sys.argv
 def get_accounts() -> list[tuple[str, pyupbit.Upbit]]:
     """Load all accounts from env."""
     accounts = []
+    consecutive_empty = 0
     for i in range(1, 100):
         name = os.getenv(f"ACCOUNT_{i}_NAME")
         key = os.getenv(f"ACCOUNT_{i}_ACCESS_KEY")
         secret = os.getenv(f"ACCOUNT_{i}_SECRET_KEY")
         if not any([name, key, secret]):
+            consecutive_empty += 1
+            if consecutive_empty >= 3:
+                break
             continue
+        consecutive_empty = 0
         if not all([name, key, secret]):
             print(f"Skipping ACCOUNT_{i}: incomplete credentials")
             continue
