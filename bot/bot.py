@@ -155,8 +155,8 @@ class VBOBot:
                         amount = min(alloc, cash * 0.99)
                         if amount <= 0:
                             continue
-                        if await asyncio.to_thread(account.buy, symbol, target, amount):
-                            cash = await asyncio.to_thread(account.balance, "KRW")
+                        await asyncio.to_thread(account.buy, symbol, target, amount)
+                        cash = await asyncio.to_thread(account.balance, "KRW")
                         await asyncio.sleep(cfg.ORDER_DELAY_SEC)
 
                 await asyncio.sleep(cfg.CHECK_INTERVAL_SEC)
