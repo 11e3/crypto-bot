@@ -363,8 +363,8 @@ class Account:
             ticker = f"KRW-{symbol}"
             price = price_now  # already fetched above for dust guard
 
-            # Only liquidate bot-tracked quantity, not full wallet balance.
-            qty = min(balance_qty, pos.quantity)
+            # Liquidate the full wallet balance, including any manually purchased amount.
+            qty = balance_qty
             if qty <= 0:
                 return False
 

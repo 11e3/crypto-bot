@@ -123,13 +123,13 @@ class TestAccount:
         account.positions.remove.assert_not_called()
         mock_error.assert_called_once()
 
-    def test_sell_uses_tracked_position_qty_not_full_balance(self) -> None:
-        """Should sell only bot-tracked quantity."""
+    def test_sell_liquidates_full_wallet_balance_including_manual_buys(self) -> None:
+        """Should sell the full wallet balance, including any manually purchased amount."""
         account = self._make_account()
         account.positions.get.return_value = Position("BTC", 0.1, 50000.0, "t")
         account._api.get_balance.return_value = 0.5  # wallet has extra manual position
         account._api.sell_market_order.return_value = {"uuid": "order-uuid"}
-        account._get_fill = MagicMock(return_value=(55000.0, 0.1))
+        account._get_fill = MagicMock(return_value=(55000.0, 0.5))
 
         with (
             patch("bot.account.get_price", return_value=55000.0),
@@ -139,7 +139,7 @@ class TestAccount:
             result = account.sell("BTC")
 
         assert result is True
-        account._api.sell_market_order.assert_called_once_with("KRW-BTC", 0.1)
+        account._api.sell_market_order.assert_called_once_with("KRW-BTC", 0.5)
         account.positions.remove.assert_called_once_with("BTC")
 
     def test_sell_always_removes_position_after_fill(self) -> None:
