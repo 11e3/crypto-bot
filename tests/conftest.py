@@ -24,6 +24,7 @@ def clean_env() -> Generator[None, None, None]:
         "NOISE_RATIO",
         "TELEGRAM_BOT_TOKEN",
         "TELEGRAM_CHAT_ID",
+        "TWITTER_TRACK_ACCOUNTS",
     ]
     for key in env_keys:
         os.environ.pop(key, None)

@@ -345,6 +345,92 @@ class TestVBOBotRuntime:
 
         assert mock_send.called
 
+    def test_daily_report_filters_snapshot_by_track_accounts_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """TWITTER_TRACK_ACCOUNTS=sub → snapshot only sub's equity, not Main's."""
+        bot = self._make_bot()
+        main = MagicMock()
+        main.name = "Main"
+        main.balance.return_value = 100_000.0
+        main.positions.get.return_value = None
+        main._api = MagicMock(name="main_api")
+        sub = MagicMock()
+        sub.name = "sub"
+        sub.balance.return_value = 50_000.0
+        sub.positions.get.return_value = None
+        sub._api = MagicMock(name="sub_api")
+        bot.accounts = [main, sub]
+        cfg = MagicMock(symbols=("BTC",), ma_short=5, btc_ma=20)
+
+        monkeypatch.setenv("TWITTER_TRACK_ACCOUNTS", "sub")
+        with (
+            patch("bot.bot.get_config", return_value=cfg),
+            patch("bot.bot.send_telegram"),
+            patch("bot.bot.sync_flows", return_value=0) as mock_sync,
+            patch("bot.bot.append_snapshot") as mock_snap,
+        ):
+            bot._daily_report({})
+
+        # Snapshot = sub only, not Main + sub.
+        ((equity_arg,), _) = mock_snap.call_args
+        assert equity_arg == pytest.approx(50_000.0)
+        # Flow sync also restricted to sub.
+        ((accounts_arg,), _) = mock_sync.call_args
+        assert [name for name, _ in accounts_arg] == ["sub"]
+
+    def test_daily_report_unset_env_tracks_all_accounts(self) -> None:
+        """Default (env unset) = backwards-compatible: snapshot all accounts."""
+        bot = self._make_bot()
+        a = MagicMock()
+        a.name = "Main"
+        a.balance.return_value = 100_000.0
+        a.positions.get.return_value = None
+        a._api = MagicMock()
+        b = MagicMock()
+        b.name = "sub"
+        b.balance.return_value = 50_000.0
+        b.positions.get.return_value = None
+        b._api = MagicMock()
+        bot.accounts = [a, b]
+        cfg = MagicMock(symbols=("BTC",), ma_short=5, btc_ma=20)
+
+        with (
+            patch("bot.bot.get_config", return_value=cfg),
+            patch("bot.bot.send_telegram"),
+            patch("bot.bot.sync_flows", return_value=0),
+            patch("bot.bot.append_snapshot") as mock_snap,
+        ):
+            bot._daily_report({})
+
+        ((equity_arg,), _) = mock_snap.call_args
+        assert equity_arg == pytest.approx(150_000.0)  # both summed
+
+    def test_daily_report_track_env_with_unknown_name_skips_snapshot(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A typo'd name should NOT snapshot zero — it should skip entirely."""
+        bot = self._make_bot()
+        a = MagicMock()
+        a.name = "Main"
+        a.balance.return_value = 100_000.0
+        a.positions.get.return_value = None
+        a._api = MagicMock()
+        bot.accounts = [a]
+        cfg = MagicMock(symbols=("BTC",), ma_short=5, btc_ma=20)
+
+        monkeypatch.setenv("TWITTER_TRACK_ACCOUNTS", "typo")
+        with (
+            patch("bot.bot.get_config", return_value=cfg),
+            patch("bot.bot.send_telegram"),
+            patch("bot.bot.sync_flows") as mock_sync,
+            patch("bot.bot.append_snapshot") as mock_snap,
+        ):
+            bot._daily_report({})
+
+        mock_sync.assert_not_called()
+        mock_snap.assert_not_called()
+
     def test_daily_report_syncs_flows_with_account_apis(self) -> None:
         """sync_flows must be passed (name, _api) for each account so it can
         hit Upbit's deposit/withdraw endpoints under each account's auth."""
