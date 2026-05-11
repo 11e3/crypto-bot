@@ -1,11 +1,25 @@
-"""Performance metric calculations.
+"""Performance metric calculations (time-weighted return).
+
+All public metrics are computed from a NAV (net asset value) series, which
+isolates trading P&L from capital flows. A deposit of 10M KRW makes raw
+equity jump 10M; the NAV stays put.
+
+NAV construction:
+
+    NAV[0]  = 1.0
+    flow_i  = sum of flows in (points[i-1].date, points[i].date]
+    r_i     = (equity[i] − flow_i) / equity[i-1] − 1
+    NAV[i]  = NAV[i-1] * (1 + r_i)
+
+All return ratios (today / MTD / YTD / total / monthly bars / drawdowns)
+are derived from NAV — that's the "TWR" guarantee.
 
 Two distinct drawdown concepts — they are NOT the same MDD:
 
-* `dd_from_peak`  Current equity vs. all-time-high. Dynamic, often 0 (at ATH).
+* `dd_from_peak`  Current NAV vs. all-time-high NAV. Dynamic, often 0.
                   Lives in the daily tweet body — "where are we right now."
-* `max_dd`        Worst historical peak-to-trough drawdown. Static once
-                  realized. Lives in the chart stats panel.
+* `max_dd`        Worst historical peak-to-trough on the NAV series. Static
+                  once realized. Lives in the chart stats panel.
 
 Annualization uses 365 trading days because crypto markets are 24/7.
 """
@@ -16,7 +30,7 @@ from dataclasses import dataclass
 from datetime import date as date_t
 from datetime import timedelta
 
-from .equity import EquityPoint
+from .equity import EquityPoint, Flow
 
 TRADING_DAYS_PER_YEAR = 365
 
@@ -28,7 +42,7 @@ class DailySnapshot:
     today_return: float
     mtd_return: float
     ytd_return: float
-    dd_from_peak: float  # <= 0; 0 means current equity is the ATH
+    dd_from_peak: float  # <= 0; 0 means current NAV is the ATH
     as_of: date_t
 
 
@@ -42,7 +56,7 @@ class TrackRecord:
     cagr: float
     sharpe: float
     calmar: float
-    max_dd: float  # <= 0; historical worst peak-to-trough
+    max_dd: float  # <= 0; historical worst peak-to-trough on NAV
 
 
 @dataclass(frozen=True)
@@ -58,8 +72,18 @@ class MonthlySnapshot:
     as_of: date_t
 
 
+# ---------------------------------------------------------------------------
+# Raw (no-flow) helpers — exposed for tests and chart annotations only.
+# Internal metric code uses NAV-based variants below.
+# ---------------------------------------------------------------------------
+
+
 def daily_returns(points: Sequence[EquityPoint]) -> list[float]:
-    """Period-over-period returns. Length is len(points) - 1."""
+    """Raw period-over-period equity returns (no flow adjustment).
+
+    Length is len(points) - 1. Distorts on deposit/withdrawal days; use
+    `daily_returns_twr` for performance reporting.
+    """
     out: list[float] = []
     for i in range(1, len(points)):
         prev_eq = points[i - 1].equity
@@ -69,7 +93,7 @@ def daily_returns(points: Sequence[EquityPoint]) -> list[float]:
 
 
 def drawdown_series(points: Sequence[EquityPoint]) -> list[float]:
-    """Per-point drawdown from running maximum (<= 0)."""
+    """Raw per-point drawdown from running maximum (<= 0)."""
     running_max = 0.0
     out: list[float] = []
     for p in points:
@@ -78,42 +102,114 @@ def drawdown_series(points: Sequence[EquityPoint]) -> list[float]:
     return out
 
 
-def _last_on_or_before(points: Sequence[EquityPoint], cutoff: date_t) -> EquityPoint | None:
-    last: EquityPoint | None = None
-    for p in points:
+# ---------------------------------------------------------------------------
+# TWR core: NAV series + flow-adjusted helpers
+# ---------------------------------------------------------------------------
+
+
+def _flows_by_date(flows: Sequence[Flow]) -> dict[date_t, float]:
+    out: dict[date_t, float] = {}
+    for f in flows:
+        out[f.date] = out.get(f.date, 0.0) + f.flow
+    return out
+
+
+def nav_series(
+    points: Sequence[EquityPoint],
+    flows: Sequence[Flow] = (),
+) -> list[float]:
+    """Time-weighted NAV series, NAV[0] = 1.0.
+
+    Flow on `points[0].date` is treated as starting capital (does not
+    affect any return). Flows on later dates are subtracted from that
+    day's equity change before computing the day's return.
+    """
+    if not points:
+        return []
+
+    flow_map = _flows_by_date(flows)
+    nav: list[float] = [1.0]
+    for i in range(1, len(points)):
+        prev_eq = points[i - 1].equity
+        cur_eq = points[i].equity
+        # Sum flows in (prev.date, cur.date] — handles gaps in snapshots.
+        flow_in_period = 0.0
+        d = points[i - 1].date + timedelta(days=1)
+        while d <= points[i].date:
+            flow_in_period += flow_map.get(d, 0.0)
+            d += timedelta(days=1)
+        r = (cur_eq - flow_in_period) / prev_eq - 1 if prev_eq > 0 else 0.0
+        nav.append(nav[-1] * (1 + r))
+    return nav
+
+
+def daily_returns_twr(
+    points: Sequence[EquityPoint],
+    flows: Sequence[Flow] = (),
+) -> list[float]:
+    """Flow-adjusted daily returns derived from NAV."""
+    nav = nav_series(points, flows)
+    return [nav[i] / nav[i - 1] - 1 for i in range(1, len(nav))]
+
+
+def drawdown_series_twr(
+    points: Sequence[EquityPoint],
+    flows: Sequence[Flow] = (),
+) -> list[float]:
+    """Drawdown on the NAV series."""
+    nav = nav_series(points, flows)
+    running_max = 0.0
+    out: list[float] = []
+    for v in nav:
+        running_max = max(running_max, v)
+        out.append(v / running_max - 1 if running_max > 0 else 0.0)
+    return out
+
+
+def _last_index_on_or_before(points: Sequence[EquityPoint], cutoff: date_t) -> int | None:
+    last: int | None = None
+    for i, p in enumerate(points):
         if p.date <= cutoff:
-            last = p
+            last = i
         else:
             break
     return last
 
 
-def daily_snapshot(points: Sequence[EquityPoint]) -> DailySnapshot:
-    """Daily-tweet metrics, computed against the latest point."""
+# ---------------------------------------------------------------------------
+# Public metric calculations
+# ---------------------------------------------------------------------------
+
+
+def daily_snapshot(
+    points: Sequence[EquityPoint],
+    flows: Sequence[Flow] = (),
+) -> DailySnapshot:
+    """Daily-tweet metrics derived from the NAV series."""
     if len(points) < 2:
         raise ValueError("Need at least 2 equity points for daily snapshot")
 
+    nav = nav_series(points, flows)
     latest = points[-1]
-    prev = points[-2]
-    today_ret = latest.equity / prev.equity - 1 if prev.equity > 0 else 0.0
+
+    today_ret = nav[-1] / nav[-2] - 1 if nav[-2] > 0 else 0.0
 
     prev_month_end = latest.date.replace(day=1) - timedelta(days=1)
-    mtd_base = _last_on_or_before(points, prev_month_end)
-    if mtd_base and mtd_base.equity > 0:
-        mtd = latest.equity / mtd_base.equity - 1
+    mtd_idx = _last_index_on_or_before(points, prev_month_end)
+    if mtd_idx is not None and nav[mtd_idx] > 0:
+        mtd = nav[-1] / nav[mtd_idx] - 1
     else:
-        # No history before this month — fall back to inception.
-        mtd = latest.equity / points[0].equity - 1 if points[0].equity > 0 else 0.0
+        mtd = nav[-1] / nav[0] - 1 if nav[0] > 0 else 0.0
 
     prev_year_end = date_t(latest.date.year - 1, 12, 31)
-    ytd_base = _last_on_or_before(points, prev_year_end)
-    if ytd_base and ytd_base.equity > 0:
-        ytd = latest.equity / ytd_base.equity - 1
+    ytd_idx = _last_index_on_or_before(points, prev_year_end)
+    if ytd_idx is not None and nav[ytd_idx] > 0:
+        ytd = nav[-1] / nav[ytd_idx] - 1
     else:
-        ytd = latest.equity / points[0].equity - 1 if points[0].equity > 0 else 0.0
+        ytd = nav[-1] / nav[0] - 1 if nav[0] > 0 else 0.0
 
-    ath = max(p.equity for p in points)
-    dd_peak = latest.equity / ath - 1 if ath > 0 else 0.0
+    nav_max = max(nav)
+    dd_peak = nav[-1] / nav_max - 1 if nav_max > 0 else 0.0
 
     return DailySnapshot(
         today_return=today_ret,
@@ -124,22 +220,23 @@ def daily_snapshot(points: Sequence[EquityPoint]) -> DailySnapshot:
     )
 
 
-def track_record(points: Sequence[EquityPoint]) -> TrackRecord:
-    """Slow-changing stats-panel metrics over the full history."""
+def track_record(
+    points: Sequence[EquityPoint],
+    flows: Sequence[Flow] = (),
+) -> TrackRecord:
+    """Slow-changing stats-panel metrics derived from the NAV series."""
     if len(points) < 2:
         raise ValueError("Need at least 2 equity points for track record")
 
+    nav = nav_series(points, flows)
     first = points[0]
     last = points[-1]
-    total_ret = last.equity / first.equity - 1 if first.equity > 0 else 0.0
+    total_ret = nav[-1] - 1  # NAV starts at 1.0
 
     days = (last.date - first.date).days
-    if days > 0 and first.equity > 0:
-        cagr = (last.equity / first.equity) ** (365.25 / days) - 1
-    else:
-        cagr = 0.0
+    cagr = nav[-1] ** (365.25 / days) - 1 if days > 0 and nav[-1] > 0 else 0.0
 
-    rets = daily_returns(points)
+    rets = daily_returns_twr(points, flows)
     if len(rets) >= 2:
         mean = sum(rets) / len(rets)
         var = sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
@@ -148,7 +245,7 @@ def track_record(points: Sequence[EquityPoint]) -> TrackRecord:
     else:
         sharpe = 0.0
 
-    dd = drawdown_series(points)
+    dd = drawdown_series_twr(points, flows)
     max_dd = min(dd) if dd else 0.0
     calmar = cagr / abs(max_dd) if max_dd < 0 else 0.0
 
@@ -167,32 +264,37 @@ def _month_key(d: date_t) -> str:
     return f"{d.year:04d}-{d.month:02d}"
 
 
-def monthly_snapshot(points: Sequence[EquityPoint]) -> MonthlySnapshot:
-    """Metrics for the 1st-of-month tweet: reports the just-closed month."""
+def monthly_snapshot(
+    points: Sequence[EquityPoint],
+    flows: Sequence[Flow] = (),
+) -> MonthlySnapshot:
+    """Metrics for the 1st-of-month tweet, derived from NAV."""
     if len(points) < 2:
         raise ValueError("Need at least 2 equity points for monthly snapshot")
 
+    nav = nav_series(points, flows)
     latest = points[-1]
     first_of_this_month = latest.date.replace(day=1)
     prev_month_end = first_of_this_month - timedelta(days=1)
     prev_month_start = prev_month_end.replace(day=1)
     base_cutoff = prev_month_start - timedelta(days=1)
 
-    base = _last_on_or_before(points, base_cutoff)
-    end = _last_on_or_before(points, prev_month_end)
-    if base and end and base.equity > 0:
-        month_ret = end.equity / base.equity - 1
-    elif end and end.equity > 0 and points[0].equity > 0:
-        month_ret = end.equity / points[0].equity - 1
+    base_idx = _last_index_on_or_before(points, base_cutoff)
+    end_idx = _last_index_on_or_before(points, prev_month_end)
+
+    if base_idx is not None and end_idx is not None and nav[base_idx] > 0:
+        month_ret = nav[end_idx] / nav[base_idx] - 1
+    elif end_idx is not None and nav[0] > 0:
+        month_ret = nav[end_idx] / nav[0] - 1
     else:
         month_ret = 0.0
 
     prev_year_end = date_t(prev_month_end.year - 1, 12, 31)
-    ytd_base = _last_on_or_before(points, prev_year_end)
-    if ytd_base and end and ytd_base.equity > 0:
-        ytd = end.equity / ytd_base.equity - 1
-    elif end and end.equity > 0 and points[0].equity > 0:
-        ytd = end.equity / points[0].equity - 1
+    ytd_base_idx = _last_index_on_or_before(points, prev_year_end)
+    if ytd_base_idx is not None and end_idx is not None and nav[ytd_base_idx] > 0:
+        ytd = nav[end_idx] / nav[ytd_base_idx] - 1
+    elif end_idx is not None and nav[0] > 0:
+        ytd = nav[end_idx] / nav[0] - 1
     else:
         ytd = 0.0
 
@@ -201,19 +303,25 @@ def monthly_snapshot(points: Sequence[EquityPoint]) -> MonthlySnapshot:
     for _ in range(12):
         cursor_start = cursor_end.replace(day=1)
         cursor_prev = cursor_start - timedelta(days=1)
-        m_end = _last_on_or_before(points, cursor_end)
-        m_base = _last_on_or_before(points, cursor_prev)
-        if m_end and m_base and m_base.equity > 0 and m_end.date >= cursor_start:
-            r = m_end.equity / m_base.equity - 1
+        m_end_idx = _last_index_on_or_before(points, cursor_end)
+        m_base_idx = _last_index_on_or_before(points, cursor_prev)
+        if (
+            m_end_idx is not None
+            and m_base_idx is not None
+            and nav[m_base_idx] > 0
+            and points[m_end_idx].date >= cursor_start
+        ):
+            r = nav[m_end_idx] / nav[m_base_idx] - 1
             monthly.append((_month_key(cursor_end), r))
         if cursor_prev < points[0].date:
             break
         cursor_end = cursor_prev
     monthly.reverse()
 
+    end_date = points[end_idx].date if end_idx is not None else latest.date
     return MonthlySnapshot(
         month_return=month_ret,
         ytd_return=ytd,
         last_12m_returns=monthly,
-        as_of=end.date if end else latest.date,
+        as_of=end_date,
     )

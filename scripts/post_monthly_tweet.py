@@ -1,7 +1,7 @@
 """Post the monthly tear-sheet tweet (intended for the 1st of each month UTC).
 
-Reports the just-closed month: month return, YTD, last-12-month bar chart,
-and the full track-record stats panel.
+Reports the just-closed month: TWR-adjusted month return, YTD, last-12-month
+bar chart, and the full track-record stats panel.
 """
 
 import argparse
@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from bot.config import load_env  # noqa: E402
 from bot.performance.charts import tear_sheet  # noqa: E402
 from bot.performance.composer import monthly_text  # noqa: E402
-from bot.performance.equity import DEFAULT_PATH, load  # noqa: E402
+from bot.performance.equity import DEFAULT_FLOWS_PATH, DEFAULT_PATH, load, load_flows  # noqa: E402
 from bot.performance.metrics import monthly_snapshot, track_record  # noqa: E402
 from bot.performance.twitter_client import TwitterCreds, post_tweet  # noqa: E402
 
@@ -22,6 +22,7 @@ from bot.performance.twitter_client import TwitterCreds, post_tweet  # noqa: E40
 def main() -> int:
     parser = argparse.ArgumentParser(description="Post the monthly tear-sheet tweet.")
     parser.add_argument("--equity-csv", type=Path, default=DEFAULT_PATH)
+    parser.add_argument("--flows-csv", type=Path, default=DEFAULT_FLOWS_PATH)
     parser.add_argument("--out-dir", type=Path, default=Path("data/output"))
     parser.add_argument(
         "--dry-run",
@@ -34,13 +35,18 @@ def main() -> int:
     load_env()
 
     points = load(args.equity_csv)
-    ms = monthly_snapshot(points)
-    tr = track_record(points)
+    flows = load_flows(args.flows_csv)
+    ms = monthly_snapshot(points, flows)
+    tr = track_record(points, flows)
     text = monthly_text(ms)
-    chart_path = tear_sheet(points, tr, ms, args.out_dir / f"monthly_{ms.as_of.isoformat()}.png")
+    chart_path = tear_sheet(
+        points, tr, ms, args.out_dir / f"monthly_{ms.as_of.isoformat()}.png", flows
+    )
 
     logging.info("Tweet text:\n%s", text)
     logging.info("Tear-sheet: %s", chart_path)
+    if flows:
+        logging.info("Loaded %d flow record(s)", len(flows))
 
     if args.dry_run:
         logging.info("Dry-run: skipping post")

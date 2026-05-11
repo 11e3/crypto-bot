@@ -1,5 +1,10 @@
 """Equity-curve charts with stats panels (CTA-style tear-sheets).
 
+The plotted curve is `NAV × inception_equity` — a hypothetical "if you'd
+started with the inception capital and never deposited or withdrew" series.
+This is the TWR convention: a deposit shouldn't make the curve jump up.
+Operators can still read raw equity from `data/equity_history.csv`.
+
 Two products:
 
 * `daily_chart`: equity curve + fixed stats panel. Lives at top of every
@@ -20,8 +25,8 @@ matplotlib.use("Agg")  # Headless backend — CI/Docker have no display.
 import matplotlib.dates as mdates  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 
-from .equity import EquityPoint  # noqa: E402
-from .metrics import MonthlySnapshot, TrackRecord, drawdown_series  # noqa: E402
+from .equity import EquityPoint, Flow  # noqa: E402
+from .metrics import MonthlySnapshot, TrackRecord, drawdown_series_twr, nav_series  # noqa: E402
 
 _EQUITY_COLOR = "#1da1f2"
 _DRAWDOWN_COLOR = "#d83a3a"
@@ -63,13 +68,25 @@ def _format_date_axis(ax: plt.Axes) -> None:
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
 
 
-def daily_chart(points: Sequence[EquityPoint], tr: TrackRecord, out: Path) -> Path:
+def _hypothetical_equity(points: Sequence[EquityPoint], flows: Sequence[Flow]) -> list[float]:
+    """NAV × inception equity — a flow-free hypothetical curve."""
+    nav = nav_series(points, flows)
+    base = points[0].equity if points else 0.0
+    return [n * base for n in nav]
+
+
+def daily_chart(
+    points: Sequence[EquityPoint],
+    tr: TrackRecord,
+    out: Path,
+    flows: Sequence[Flow] = (),
+) -> Path:
     """Render the daily equity-curve chart with stats panel."""
     if len(points) < 2:
         raise ValueError("daily_chart needs at least 2 equity points")
 
     dates = [p.date for p in points]
-    equity = [p.equity for p in points]
+    equity = _hypothetical_equity(points, flows)
     ymin = min(equity)
 
     fig, ax = plt.subplots(figsize=(12.8, 7.2), dpi=125)
@@ -81,7 +98,7 @@ def daily_chart(points: Sequence[EquityPoint], tr: TrackRecord, out: Path) -> Pa
         loc="left",
         pad=12,
     )
-    ax.set_ylabel("Equity (KRW)")
+    ax.set_ylabel("Equity (KRW, TWR)")
     ax.grid(True, alpha=0.25)
     _format_date_axis(ax)
     fig.autofmt_xdate()
@@ -115,6 +132,7 @@ def tear_sheet(
     tr: TrackRecord,
     ms: MonthlySnapshot,
     out: Path,
+    flows: Sequence[Flow] = (),
 ) -> Path:
     """Render the monthly tear-sheet: equity + drawdown + 12m bars + stats."""
     if len(points) < 2:
@@ -128,7 +146,7 @@ def tear_sheet(
     ax_panel = fig.add_subplot(gs[2, 1])
 
     dates = [p.date for p in points]
-    equity = [p.equity for p in points]
+    equity = _hypothetical_equity(points, flows)
     ymin = min(equity)
     ax_eq.plot(dates, equity, color=_EQUITY_COLOR, linewidth=1.8)
     ax_eq.fill_between(dates, equity, ymin, alpha=0.08, color=_EQUITY_COLOR)
@@ -137,11 +155,11 @@ def tear_sheet(
         fontsize=14,
         loc="left",
     )
-    ax_eq.set_ylabel("Equity (KRW)")
+    ax_eq.set_ylabel("Equity (KRW, TWR)")
     ax_eq.grid(True, alpha=0.25)
     _format_date_axis(ax_eq)
 
-    dd_pct = [d * 100 for d in drawdown_series(points)]
+    dd_pct = [d * 100 for d in drawdown_series_twr(points, flows)]
     ax_dd.fill_between(dates, dd_pct, 0, color=_DRAWDOWN_COLOR, alpha=0.45)
     ax_dd.plot(dates, dd_pct, color=_DRAWDOWN_EDGE, linewidth=1.0)
     ax_dd.axhline(0, color="black", linewidth=0.6)
