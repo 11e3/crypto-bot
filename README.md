@@ -191,7 +191,7 @@ equity history CSV. Daily-changing metrics live in the tweet body; slow-changing
 metrics (CAGR, Sharpe, Calmar, Max DD, Inception, Total) live on the chart —
 so a new visitor grasps the whole track record from one image.
 
-### Data source
+### Data sources
 
 `data/equity_history.csv` — one row per UTC day:
 
@@ -201,9 +201,19 @@ date,equity
 2024-01-02,17050000.00
 ```
 
-`bot.performance.equity.append_snapshot(equity)` is the writer; it's idempotent
-on same-day re-runs. Wire it into your own daily-report hook to keep the CSV
-current.
+`data/flows.csv` — capital flows (deposits + / withdrawals −) so the TWR
+calculation can isolate trading P&L from inflows/outflows:
+
+```csv
+date,flow_krw,note,upbit_uuid
+2024-03-15,5000000.00,deposit (Main),94332e99-3a87-4a35-...
+2024-06-20,-1001000.00,withdraw (Main),...
+```
+
+Both CSVs are written automatically by the bot's daily report:
+- Equity snapshot via `append_snapshot()` (idempotent per UTC day).
+- Flows via `sync_flows()`, which pulls Upbit `/v1/deposits` + `/v1/withdraws`
+  and dedupes by Upbit's UUID. ACCEPTED KRW entries only.
 
 ### Tweet schedule
 
@@ -215,11 +225,17 @@ current.
 Quarterly / half-year / annual posts are intended to be hand-written with a
 retrospective comment.
 
+All return metrics are **time-weighted (TWR)**: capital flows are subtracted
+from equity changes before computing returns. A 10M KRW deposit doesn't show
+as a +100% day. The plotted curve is `NAV × inception_equity` — a hypothetical
+"if you'd never deposited or withdrawn" series.
+
 The two drawdown metrics are deliberately separated:
 
-- **DD from peak** (daily tweet) — current equity vs. all-time-high. Dynamic,
+- **DD from peak** (daily tweet) — current NAV vs. all-time-high NAV. Dynamic,
   often 0% when at ATH.
-- **Max DD** (stats panel) — worst historical peak-to-trough. Static once realized.
+- **Max DD** (stats panel) — worst historical peak-to-trough on NAV. Static
+  once realized; withdrawal-induced equity drops do NOT count.
 
 ### Setup
 
@@ -253,9 +269,10 @@ crypto-bot/
 │   ├── tracker.py
 │   ├── utils.py
 │   └── performance/        # Twitter track-record automation
-│       ├── equity.py       # CSV history loader + snapshot writer
-│       ├── metrics.py      # CAGR/Sharpe/Calmar/MDD, DD from peak vs Max DD
-│       ├── charts.py       # Daily chart + monthly tear-sheet
+│       ├── equity.py       # CSV history + flows loader + writers
+│       ├── flow_sync.py    # Pulls Upbit deposits/withdraws into flows.csv
+│       ├── metrics.py      # TWR-based CAGR/Sharpe/Calmar/MDD on NAV series
+│       ├── charts.py       # Daily chart + monthly tear-sheet (NAV-scaled)
 │       ├── composer.py     # Tweet text formatting
 │       └── twitter_client.py
 ├── scripts/

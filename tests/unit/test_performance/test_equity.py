@@ -6,7 +6,15 @@ from pathlib import Path
 
 import pytest
 
-from bot.performance.equity import EquityPoint, append_snapshot, load
+from bot.performance.equity import (
+    EquityPoint,
+    Flow,
+    append_snapshot,
+    load,
+    load_flows,
+    merge_flows,
+    save_flows,
+)
 
 
 def _write_csv(path: Path, rows: list[tuple[str, float]]) -> None:
@@ -73,3 +81,78 @@ class TestAppendSnapshot:
         append_snapshot(100.0, snapshot_date=date(2024, 1, 1), path=p)
         # A tmp file should not linger after success.
         assert not (temp_dir / "eq.csv.tmp").exists()
+
+
+class TestLoadFlows:
+    def test_missing_file_returns_empty(self, temp_dir: Path) -> None:
+        assert load_flows(temp_dir / "missing.csv") == []
+
+    def test_invalid_header_raises(self, temp_dir: Path) -> None:
+        p = temp_dir / "bad.csv"
+        p.write_text("foo,bar\n1,2\n")
+        with pytest.raises(ValueError):
+            load_flows(p)
+
+    def test_loads_sorted_by_date(self, temp_dir: Path) -> None:
+        p = temp_dir / "flows.csv"
+        p.write_text(
+            "date,flow_krw,note,upbit_uuid\n"
+            "2024-06-20,-2000000,withdraw,u2\n"
+            "2024-03-15,5000000,deposit,u1\n"
+        )
+        flows = load_flows(p)
+        assert [f.date for f in flows] == [date(2024, 3, 15), date(2024, 6, 20)]
+        assert flows[0].flow == 5_000_000
+        assert flows[1].flow == -2_000_000
+
+    def test_handles_missing_optional_columns(self, temp_dir: Path) -> None:
+        p = temp_dir / "flows.csv"
+        p.write_text("date,flow_krw\n2024-01-01,1000\n")
+        flows = load_flows(p)
+        assert flows == [Flow(date(2024, 1, 1), 1000.0, "", "")]
+
+
+class TestSaveFlowsRoundTrip:
+    def test_round_trip(self, temp_dir: Path) -> None:
+        p = temp_dir / "flows.csv"
+        flows = [
+            Flow(date(2024, 3, 15), 5_000_000.0, "deposit", "u1"),
+            Flow(date(2024, 6, 20), -2_000_000.0, "withdraw", "u2"),
+        ]
+        save_flows(flows, p)
+        loaded = load_flows(p)
+        assert loaded == flows
+
+
+class TestMergeFlows:
+    def test_dedupes_by_uuid(self, temp_dir: Path) -> None:
+        p = temp_dir / "flows.csv"
+        existing = [Flow(date(2024, 3, 15), 5_000_000.0, "deposit", "u1")]
+        save_flows(existing, p)
+        # Same uuid → dedup, different uuid → add.
+        added = merge_flows(
+            [
+                Flow(date(2024, 3, 15), 5_000_000.0, "dup", "u1"),
+                Flow(date(2024, 6, 20), -1_000_000.0, "new", "u2"),
+            ],
+            p,
+        )
+        assert added == 1
+        flows = load_flows(p)
+        assert len(flows) == 2
+        assert {f.upbit_uuid for f in flows} == {"u1", "u2"}
+
+    def test_manual_entries_stack(self, temp_dir: Path) -> None:
+        """Two manual entries (empty uuid) on the same date should both persist."""
+        p = temp_dir / "flows.csv"
+        added1 = merge_flows([Flow(date(2024, 1, 1), 1000.0, "a", "")], p)
+        added2 = merge_flows([Flow(date(2024, 1, 1), 2000.0, "b", "")], p)
+        assert added1 == 1
+        assert added2 == 1
+        assert len(load_flows(p)) == 2
+
+    def test_zero_new_is_noop(self, temp_dir: Path) -> None:
+        p = temp_dir / "flows.csv"
+        save_flows([Flow(date(2024, 1, 1), 100.0, "x", "u1")], p)
+        added = merge_flows([Flow(date(2024, 1, 1), 100.0, "dup", "u1")], p)
+        assert added == 0

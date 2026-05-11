@@ -313,6 +313,7 @@ class TestVBOBotRuntime:
             patch("bot.bot.get_config", return_value=cfg),
             patch("bot.bot.get_price", return_value=55_000.0),
             patch("bot.bot.send_telegram"),
+            patch("bot.bot.sync_flows"),
             patch("bot.bot.append_snapshot") as mock_snap,
         ):
             bot._daily_report(sigs)
@@ -337,11 +338,57 @@ class TestVBOBotRuntime:
         with (
             patch("bot.bot.get_config", return_value=cfg),
             patch("bot.bot.send_telegram") as mock_send,
+            patch("bot.bot.sync_flows"),
             patch("bot.bot.append_snapshot", side_effect=OSError("disk full")),
         ):
             bot._daily_report({})  # must not raise
 
         assert mock_send.called
+
+    def test_daily_report_syncs_flows_with_account_apis(self) -> None:
+        """sync_flows must be passed (name, _api) for each account so it can
+        hit Upbit's deposit/withdraw endpoints under each account's auth."""
+        bot = self._make_bot()
+        acc1 = MagicMock()
+        acc1.name = "acc1"
+        acc1.balance.return_value = 100_000.0
+        acc1.positions.get.return_value = None
+        api_obj = MagicMock(name="acc1_api")
+        acc1._api = api_obj
+        bot.accounts = [acc1]
+        cfg = MagicMock(symbols=("BTC",), ma_short=5, btc_ma=20)
+
+        with (
+            patch("bot.bot.get_config", return_value=cfg),
+            patch("bot.bot.send_telegram"),
+            patch("bot.bot.append_snapshot"),
+            patch("bot.bot.sync_flows", return_value=0) as mock_sync,
+        ):
+            bot._daily_report({})
+
+        ((accounts_arg,), _) = mock_sync.call_args
+        assert accounts_arg == [("acc1", api_obj)]
+
+    def test_daily_report_swallows_flow_sync_failure(self) -> None:
+        """A flow_sync failure must not break the Telegram report or snapshot."""
+        bot = self._make_bot()
+        account = MagicMock()
+        account.name = "acc1"
+        account.balance.return_value = 100_000.0
+        account.positions.get.return_value = None
+        bot.accounts = [account]
+        cfg = MagicMock(symbols=("BTC",), ma_short=5, btc_ma=20)
+
+        with (
+            patch("bot.bot.get_config", return_value=cfg),
+            patch("bot.bot.send_telegram") as mock_send,
+            patch("bot.bot.sync_flows", side_effect=RuntimeError("upbit down")),
+            patch("bot.bot.append_snapshot") as mock_snap,
+        ):
+            bot._daily_report({})  # must not raise
+
+        assert mock_send.called
+        assert mock_snap.called  # snapshot still runs after sync failure
 
     @pytest.mark.asyncio
     async def test_heartbeat_writes_once(self, temp_dir) -> None:
