@@ -39,6 +39,10 @@ dev = [
     "pre-commit>=3.6.0",
     "pandas-stubs>=2.0.0",
 ]
+twitter = [
+    "matplotlib>=3.8",
+    "tweepy>=4.14",
+]
 
 [project.urls]
 Homepage = "https://github.com/11e3/crypto-bot"
@@ -107,6 +111,8 @@ explicit_package_bases = true
 [[tool.mypy.overrides]]
 module = [
     "pyupbit.*",
+    "matplotlib.*",
+    "tweepy.*",
 ]
 ignore_missing_imports = true
 
