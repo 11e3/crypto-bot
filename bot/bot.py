@@ -168,6 +168,19 @@ class VBOBot:
                 send_telegram_error(f"[{account.name}] Loop error: {e}", key=f"{account.name}:loop")
                 await asyncio.sleep(5)
 
+    def _tracked_accounts(self) -> list[Account]:
+        """Subset of accounts whose equity should be recorded for Twitter.
+
+        Defaults to ALL accounts. Set `TWITTER_TRACK_ACCOUNTS=name1,name2` in
+        .env to restrict the snapshot/flow-sync to specific accounts (e.g.
+        publish only the sub-account that's used as a track record).
+        """
+        raw = os.getenv("TWITTER_TRACK_ACCOUNTS", "").strip()
+        if not raw:
+            return self.accounts
+        names = {n.strip() for n in raw.split(",") if n.strip()}
+        return [a for a in self.accounts if a.name in names]
+
     def _daily_report(self, sigs: dict[str, Signal]) -> None:
         """Send daily status report via Telegram."""
         cfg = get_config()
@@ -199,7 +212,7 @@ class VBOBot:
         lines.append("")
 
         # Accounts
-        grand_total = 0.0
+        totals: dict[str, float] = {}
         for account in self.accounts:
             krw = account.balance("KRW")
             total = krw
@@ -226,26 +239,35 @@ class VBOBot:
             lines.append(f"  KRW: {krw:,.0f}")
             lines.append(f"  Total: {total:,.0f}")
             lines.append("")
-            grand_total += total
+            totals[account.name] = total
 
         send_telegram("\n".join(lines))
         log.info("Daily report sent")
+
+        # Track-record automation: only the subset configured via
+        # TWITTER_TRACK_ACCOUNTS (defaults to all accounts).
+        tracked = self._tracked_accounts()
+        if not tracked:
+            log.warning("TWITTER_TRACK_ACCOUNTS matched no accounts; skipping snapshot + flow sync")
+            return
 
         # Pull KRW deposits/withdraws and append any new ones to flows.csv.
         # Must run BEFORE the snapshot so today's flow is on file when the
         # tweet script later subtracts it from the equity change.
         try:
-            added = sync_flows([(a.name, a._api) for a in self.accounts])
+            added = sync_flows([(a.name, a._api) for a in tracked])
             if added:
                 log.info(f"Flow sync: {added} new flow(s) recorded")
         except Exception as e:
             log.warning(f"Flow sync failed: {e}")
 
-        # Record the grand-total equity for the Twitter track-record automation.
+        # Record tracked-equity for the Twitter track-record automation.
         # Idempotent on same-day re-runs; bot restarts intra-day just overwrite.
         try:
-            append_snapshot(grand_total)
-            log.info(f"Equity snapshot recorded: {grand_total:,.0f} KRW")
+            tracked_total = sum(totals[a.name] for a in tracked)
+            append_snapshot(tracked_total)
+            names = ", ".join(a.name for a in tracked)
+            log.info(f"Equity snapshot recorded: {tracked_total:,.0f} KRW ({names})")
         except Exception as e:
             log.warning(f"Equity snapshot failed: {e}")
 

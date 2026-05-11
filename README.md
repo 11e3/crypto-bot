@@ -215,6 +215,10 @@ Both CSVs are written automatically by the bot's daily report:
 - Flows via `sync_flows()`, which pulls Upbit `/v1/deposits` + `/v1/withdraws`
   and dedupes by Upbit's UUID. ACCEPTED KRW entries only.
 
+By default, the snapshot sums equity across all configured accounts. To track
+only a subset (e.g. publish a sub-account while keeping the main account
+private), set `TWITTER_TRACK_ACCOUNTS=name1,name2` in `.env`.
+
 ### Tweet schedule
 
 | Trigger | Workflow | Contents |
