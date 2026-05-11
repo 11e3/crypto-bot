@@ -1,6 +1,6 @@
 """Tests for runtime helpers in bot.bot."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -293,6 +293,55 @@ class TestVBOBotRuntime:
         msg = mock_send.call_args[0][0]
         assert "Positions: None" in msg
         assert "Conditions:" not in msg  # no signals → no conditions
+
+    def test_daily_report_records_grand_total_snapshot(self) -> None:
+        """Equity snapshot = KRW + (qty * price) across every account."""
+        bot = self._make_bot()
+        acc1 = MagicMock()
+        acc1.name = "acc1"
+        acc1.balance.side_effect = lambda symbol: 100_000.0 if symbol == "KRW" else 0.1
+        acc1.positions.get.return_value = MagicMock(entry_price=50_000.0)
+        acc2 = MagicMock()
+        acc2.name = "acc2"
+        acc2.balance.side_effect = lambda symbol: 200_000.0 if symbol == "KRW" else 0.0
+        acc2.positions.get.return_value = None
+        bot.accounts = [acc1, acc2]
+        sigs = {"BTC": Signal(symbol="BTC", target_price=52_000.0, can_buy=True, should_sell=False)}
+        cfg = MagicMock(symbols=("BTC",), ma_short=5, btc_ma=20)
+
+        with (
+            patch("bot.bot.get_config", return_value=cfg),
+            patch("bot.bot.get_price", return_value=55_000.0),
+            patch("bot.bot.send_telegram"),
+            patch("bot.bot.append_snapshot") as mock_snap,
+        ):
+            bot._daily_report(sigs)
+
+        # acc1: 100_000 KRW + 0.1 BTC * 55_000 = 105_500
+        # acc2: 200_000 KRW + nothing      = 200_000
+        # grand_total = 305_500
+        assert mock_snap.called
+        ((equity_arg,), _) = mock_snap.call_args
+        assert equity_arg == pytest.approx(305_500.0)
+
+    def test_daily_report_swallows_snapshot_failure(self) -> None:
+        """A snapshot failure must not break the Telegram report."""
+        bot = self._make_bot()
+        account = MagicMock()
+        account.name = "acc1"
+        account.balance.return_value = 100_000.0
+        account.positions.get.return_value = None
+        bot.accounts = [account]
+        cfg = MagicMock(symbols=("BTC",), ma_short=5, btc_ma=20)
+
+        with (
+            patch("bot.bot.get_config", return_value=cfg),
+            patch("bot.bot.send_telegram") as mock_send,
+            patch("bot.bot.append_snapshot", side_effect=OSError("disk full")),
+        ):
+            bot._daily_report({})  # must not raise
+
+        assert mock_send.called
 
     @pytest.mark.asyncio
     async def test_heartbeat_writes_once(self, temp_dir) -> None:

@@ -15,6 +15,7 @@ from pathlib import Path
 from .account import Account
 from .config import get_config
 from .market import DailySignals, Signal, get_price
+from .performance.equity import append_snapshot
 from .utils import send_telegram, send_telegram_error
 
 log = logging.getLogger("vbo")
@@ -197,6 +198,7 @@ class VBOBot:
         lines.append("")
 
         # Accounts
+        grand_total = 0.0
         for account in self.accounts:
             krw = account.balance("KRW")
             total = krw
@@ -223,9 +225,18 @@ class VBOBot:
             lines.append(f"  KRW: {krw:,.0f}")
             lines.append(f"  Total: {total:,.0f}")
             lines.append("")
+            grand_total += total
 
         send_telegram("\n".join(lines))
         log.info("Daily report sent")
+
+        # Record the grand-total equity for the Twitter track-record automation.
+        # Idempotent on same-day re-runs; bot restarts intra-day just overwrite.
+        try:
+            append_snapshot(grand_total)
+            log.info(f"Equity snapshot recorded: {grand_total:,.0f} KRW")
+        except Exception as e:
+            log.warning(f"Equity snapshot failed: {e}")
 
     async def _heartbeat(self) -> None:
         """Write heartbeat timestamp for Docker healthcheck."""
