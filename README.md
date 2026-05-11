@@ -227,8 +227,8 @@ retrospective comment.
 
 All return metrics are **time-weighted (TWR)**: capital flows are subtracted
 from equity changes before computing returns. A 10M KRW deposit doesn't show
-as a +100% day. The plotted curve is `NAV × inception_equity` — a hypothetical
-"if you'd never deposited or withdrawn" series.
+as a +100% day. The plotted curve is **cumulative return (%)** — currency-free,
+so no chart/tweet ever exposes the actual account balance.
 
 The two drawdown metrics are deliberately separated:
 

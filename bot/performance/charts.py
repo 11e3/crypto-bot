@@ -1,16 +1,15 @@
 """Equity-curve charts with stats panels (CTA-style tear-sheets).
 
-The plotted curve is `NAV × inception_equity` — a hypothetical "if you'd
-started with the inception capital and never deposited or withdrew" series.
-This is the TWR convention: a deposit shouldn't make the curve jump up.
-Operators can still read raw equity from `data/equity_history.csv`.
+The plotted curve is cumulative return (NAV − 1, as percent). KRW values
+never appear on any axis or annotation — the entire image is currency-free.
+Operators can still read raw equity from `data/equity_history.csv` (on disk).
 
 Two products:
 
-* `daily_chart`: equity curve + fixed stats panel. Lives at top of every
-  daily tweet so a new visitor grasps the track record in one image.
-* `tear_sheet`: equity + drawdown + last-12-months bars + stats. Attached
-  to the monthly tweet.
+* `daily_chart`: cumulative-return curve + fixed stats panel. Lives at top
+  of every daily tweet so a new visitor grasps the track record in one image.
+* `tear_sheet`: cumulative-return + drawdown + last-12-months bars + stats.
+  Attached to the monthly tweet.
 
 Requires the optional `[twitter]` extras (matplotlib).
 """
@@ -68,11 +67,9 @@ def _format_date_axis(ax: plt.Axes) -> None:
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
 
 
-def _hypothetical_equity(points: Sequence[EquityPoint], flows: Sequence[Flow]) -> list[float]:
-    """NAV × inception equity — a flow-free hypothetical curve."""
-    nav = nav_series(points, flows)
-    base = points[0].equity if points else 0.0
-    return [n * base for n in nav]
+def _cumulative_return_pct(points: Sequence[EquityPoint], flows: Sequence[Flow]) -> list[float]:
+    """Cumulative return (NAV − 1) in percent. Currency-free; never exposes KRW."""
+    return [(n - 1.0) * 100 for n in nav_series(points, flows)]
 
 
 def daily_chart(
@@ -81,24 +78,25 @@ def daily_chart(
     out: Path,
     flows: Sequence[Flow] = (),
 ) -> Path:
-    """Render the daily equity-curve chart with stats panel."""
+    """Render the daily cumulative-return chart with stats panel."""
     if len(points) < 2:
         raise ValueError("daily_chart needs at least 2 equity points")
 
     dates = [p.date for p in points]
-    equity = _hypothetical_equity(points, flows)
-    ymin = min(equity)
+    curve = _cumulative_return_pct(points, flows)
+    ymin = min(0.0, min(curve))
 
     fig, ax = plt.subplots(figsize=(12.8, 7.2), dpi=125)
-    ax.plot(dates, equity, color=_EQUITY_COLOR, linewidth=1.8)
-    ax.fill_between(dates, equity, ymin, alpha=0.08, color=_EQUITY_COLOR)
+    ax.plot(dates, curve, color=_EQUITY_COLOR, linewidth=1.8)
+    ax.fill_between(dates, curve, ymin, alpha=0.08, color=_EQUITY_COLOR)
+    ax.axhline(0, color="black", linewidth=0.5, alpha=0.4)
     ax.set_title(
         f"Live Track Record   {tr.inception.isoformat()} → {tr.as_of.isoformat()}",
         fontsize=14,
         loc="left",
         pad=12,
     )
-    ax.set_ylabel("Equity (KRW, TWR)")
+    ax.set_ylabel("Cumulative return (%)")
     ax.grid(True, alpha=0.25)
     _format_date_axis(ax)
     fig.autofmt_xdate()
@@ -146,16 +144,17 @@ def tear_sheet(
     ax_panel = fig.add_subplot(gs[2, 1])
 
     dates = [p.date for p in points]
-    equity = _hypothetical_equity(points, flows)
-    ymin = min(equity)
-    ax_eq.plot(dates, equity, color=_EQUITY_COLOR, linewidth=1.8)
-    ax_eq.fill_between(dates, equity, ymin, alpha=0.08, color=_EQUITY_COLOR)
+    curve = _cumulative_return_pct(points, flows)
+    ymin = min(0.0, min(curve))
+    ax_eq.plot(dates, curve, color=_EQUITY_COLOR, linewidth=1.8)
+    ax_eq.fill_between(dates, curve, ymin, alpha=0.08, color=_EQUITY_COLOR)
+    ax_eq.axhline(0, color="black", linewidth=0.5, alpha=0.4)
     ax_eq.set_title(
         f"Live Track Record   {tr.inception.isoformat()} → {tr.as_of.isoformat()}",
         fontsize=14,
         loc="left",
     )
-    ax_eq.set_ylabel("Equity (KRW, TWR)")
+    ax_eq.set_ylabel("Cumulative return (%)")
     ax_eq.grid(True, alpha=0.25)
     _format_date_axis(ax_eq)
 
