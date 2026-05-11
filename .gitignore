@@ -1,5 +1,4 @@
 venv/
-tests/
 __pycache__/
 *.pyc
 .env
@@ -15,3 +14,6 @@ trades_*.csv
 .claude
 crypto_bot.egg-info
 CLAUDE.md
+
+# Rendered tweet artifacts (charts are regenerated each run)
+data/output/

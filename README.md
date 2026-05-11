@@ -184,6 +184,61 @@ python scripts/liquidate.py
 python scripts/liquidate.py --execute
 ```
 
+## Live Track Record on Twitter (Optional)
+
+Automates posting daily / monthly performance updates to Twitter (X) from an
+equity history CSV. Daily-changing metrics live in the tweet body; slow-changing
+metrics (CAGR, Sharpe, Calmar, Max DD, Inception, Total) live on the chart —
+so a new visitor grasps the whole track record from one image.
+
+### Data source
+
+`data/equity_history.csv` — one row per UTC day:
+
+```csv
+date,equity
+2024-01-01,17000000.00
+2024-01-02,17050000.00
+```
+
+`bot.performance.equity.append_snapshot(equity)` is the writer; it's idempotent
+on same-day re-runs. Wire it into your own daily-report hook to keep the CSV
+current.
+
+### Tweet schedule
+
+| Trigger | Workflow | Contents |
+|---|---|---|
+| 00:00 UTC daily | `.github/workflows/twitter-daily.yml` | `Today / MTD / YTD / DD from peak` + equity curve with stats panel |
+| 00:05 UTC, day 1 | `.github/workflows/twitter-monthly.yml` | `Month / YTD` + full tear-sheet (equity, drawdown, last-12-months bars, stats) |
+
+Quarterly / half-year / annual posts are intended to be hand-written with a
+retrospective comment.
+
+The two drawdown metrics are deliberately separated:
+
+- **DD from peak** (daily tweet) — current equity vs. all-time-high. Dynamic,
+  often 0% when at ATH.
+- **Max DD** (stats panel) — worst historical peak-to-trough. Static once realized.
+
+### Setup
+
+```bash
+pip install ".[twitter]"
+```
+
+Set GitHub Actions secrets (from a Twitter app with Read+Write):
+`TWITTER_API_KEY`, `TWITTER_API_SECRET`, `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_SECRET`.
+
+### Local dry-run
+
+```bash
+python scripts/post_daily_tweet.py --equity-csv data/equity_history.csv --dry-run
+python scripts/post_monthly_tweet.py --equity-csv data/equity_history.csv --dry-run
+```
+
+Charts render to `data/output/` without hitting the Twitter API.
+
 ## Project Structure
 
 ```text
@@ -196,9 +251,17 @@ crypto-bot/
 │   ├── logger.py
 │   ├── market.py
 │   ├── tracker.py
-│   └── utils.py
+│   ├── utils.py
+│   └── performance/        # Twitter track-record automation
+│       ├── equity.py       # CSV history loader + snapshot writer
+│       ├── metrics.py      # CAGR/Sharpe/Calmar/MDD, DD from peak vs Max DD
+│       ├── charts.py       # Daily chart + monthly tear-sheet
+│       ├── composer.py     # Tweet text formatting
+│       └── twitter_client.py
 ├── scripts/
-│   └── liquidate.py
+│   ├── liquidate.py
+│   ├── post_daily_tweet.py
+│   └── post_monthly_tweet.py
 ├── tests/
 │   ├── unit/
 │   └── integration/
