@@ -5,6 +5,7 @@ services:
     env_file: .env
     volumes:
       - ./logs:/app/logs
+      - ./data:/app/data
       - ./bot:/app/bot:ro
       - ./bot.py:/app/bot.py:ro
     healthcheck:
