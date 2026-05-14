@@ -13,6 +13,7 @@ try:
     import pyupbit
 
     from bot import load_env
+    from bot.logger import Trade, TradeLogger
 except ImportError as e:
     print(f"Import error: {e}")
     sys.exit(1)
@@ -41,9 +42,67 @@ def get_accounts() -> list[tuple[str, pyupbit.Upbit]]:
     return accounts
 
 
-def liquidate_account(_name: str, api: pyupbit.Upbit) -> float:
+def _log_manual_sell(
+    trade_logger: TradeLogger,
+    api: pyupbit.Upbit,
+    ticker: str,
+    order_uuid: str,
+    fallback_price: float,
+    fallback_qty: float,
+) -> None:
+    """Record a manual liquidation in the standard trade CSV.
+
+    Reuses the bot's `Trade` schema so backtest/track-record tooling
+    sees manual sells distinguished only by `notes="manual liquidation"`.
+    Best-effort: fee and exact fill values come from a follow-up
+    get_order; falls back to caller's pre-sell estimates if that fails.
+    """
+    import time as _time
+
+    fill_price, fill_qty, fill_fee = fallback_price, fallback_qty, 0.0
+    try:
+        _time.sleep(0.5)
+        info = api.get_order(order_uuid)
+        if isinstance(info, dict) and info.get("state") in ("done", "cancel"):
+            paid_fee = float(info.get("paid_fee", 0) or 0)
+            trades = info.get("trades", [])
+            if isinstance(trades, list) and trades:
+                krw = sum(float(t.get("funds", 0) or 0) for t in trades if isinstance(t, dict))
+                qty = sum(float(t.get("volume", 0) or 0) for t in trades if isinstance(t, dict))
+                if qty > 0:
+                    fill_price, fill_qty = krw / qty, qty
+            fill_fee = paid_fee
+    except Exception as e:
+        print(f"  (fee/fill lookup failed: {e})")
+
+    try:
+        krw_balance = float(api.get_balance("KRW") or 0)
+    except Exception:
+        krw_balance = 0.0
+
+    trade_logger.log(
+        Trade.sell(
+            order_id=order_uuid,
+            symbol=ticker,
+            price=fill_price,
+            qty=fill_qty,
+            amount=fill_price * fill_qty,
+            fee=fill_fee,
+            fee_currency="KRW",
+            signal_data={"manual": True},
+            account_balance_krw=krw_balance,
+            position_after={},
+            profit_pct=0.0,  # entry price unknown to liquidate.py
+            profit_krw=0.0,
+            notes="manual liquidation",
+        )
+    )
+
+
+def liquidate_account(name: str, api: pyupbit.Upbit) -> float:
     """Sell all coins in account. Returns total KRW value."""
     total = 0.0
+    trade_logger = TradeLogger(name) if not DRY_RUN else None
     try:
         balances = api.get_balances()
     except Exception as e:
@@ -96,6 +155,15 @@ def liquidate_account(_name: str, api: pyupbit.Upbit) -> float:
             if result and isinstance(result, dict) and "uuid" in result:
                 print("OK")
                 total += value
+                if trade_logger is not None:
+                    _log_manual_sell(
+                        trade_logger,
+                        api,
+                        ticker,
+                        result["uuid"],
+                        fallback_price=price,
+                        fallback_qty=amount,
+                    )
             else:
                 print(f"FAILED: {result}")
 

@@ -9,7 +9,7 @@ import pyupbit
 
 from .config import get_config, order_limiter
 from .logger import Trade, TradeLogger
-from .market import get_price
+from .market import Signal, get_price
 from .tracker import PositionTracker
 from .utils import send_telegram, send_telegram_error
 
@@ -127,7 +127,7 @@ class Account:
                 continue
             if not isinstance(fallback_price, (int, float)):
                 continue
-            fill_price, fill_qty = self._get_fill(uuid, float(fallback_price))
+            fill_price, fill_qty, fill_fee = self._get_fill(uuid, float(fallback_price))
             if fill_qty <= 0:
                 post_qty = self._get_balance_value(symbol, log_error=False)
                 if isinstance(pre_qty, (int, float)) and post_qty is not None:
@@ -153,7 +153,31 @@ class Account:
             self._zero_balance_counts.pop(symbol, None)
             self._pending_buys.pop(symbol, None)
             self._clear_buy_block(symbol)
-            self._logger.log(Trade.buy(symbol, fill_price, fill_qty, fill_price * fill_qty))
+            post_balance = self._get_balance_value("KRW", log_error=False) or 0.0
+            pos_after = self.positions.get(symbol)
+            self._logger.log(
+                Trade.buy(
+                    order_id=uuid,
+                    symbol=f"KRW-{symbol}",
+                    price=fill_price,
+                    qty=fill_qty,
+                    amount=fill_price * fill_qty,
+                    fee=fill_fee,
+                    fee_currency="KRW",
+                    signal_data={
+                        "recovery": True,
+                        "pending_amount": float(amount),
+                        "fallback_price": float(fallback_price),
+                    },
+                    account_balance_krw=post_balance,
+                    position_after=(
+                        {"qty": pos_after.quantity, "avg_price": pos_after.entry_price}
+                        if pos_after
+                        else {}
+                    ),
+                    notes="pending-buy recovered",
+                )
+            )
             send_telegram(
                 f"🟢 <b>BUY RECOVERED</b> [{self.name}] {symbol}\n{fill_qty:.8f} @ {fill_price:,.0f} KRW"
             )
@@ -202,26 +226,37 @@ class Account:
                 log.error(f"[{self.name}] Balance error ({currency}): {e}")
             return None
 
-    def _get_fill(self, uuid: str, fallback: float) -> tuple[float, float]:
-        """Get fill price and quantity from a terminal order. Returns (fallback, 0) for non-terminal orders."""
+    def _get_fill(self, uuid: str, fallback: float) -> tuple[float, float, float]:
+        """Get fill price, quantity, and paid fee from a terminal order.
+
+        Returns (fallback, 0, 0) for non-terminal orders or on error.
+        Fee is in KRW for KRW-market orders (Upbit's `paid_fee` field).
+        """
         try:
             order_limiter.wait()
             info = self._api.get_order(uuid)
             if info and info.get("state") in ("done", "cancel"):
+                paid_fee = float(info.get("paid_fee", 0) or 0)
                 trades = info.get("trades", [])
                 if trades:
                     krw = sum(float(t.get("funds", 0) or 0) for t in trades if isinstance(t, dict))
                     qty = sum(float(t.get("volume", 0) or 0) for t in trades if isinstance(t, dict))
-                    return (krw / qty if qty else fallback), qty
+                    return (krw / qty if qty else fallback), qty, paid_fee
                 executed = float(info.get("executed_volume", 0) or 0)
-                return float(info.get("price", fallback)), executed
+                return float(info.get("price", fallback)), executed, paid_fee
             # Order not yet terminal — do not trust partial executed_volume
-            return fallback, 0.0
+            return fallback, 0.0, 0.0
         except Exception as e:
             log.warning(f"[{self.name}] _get_fill failed for {uuid}: {e}")
-            return fallback, 0.0
+            return fallback, 0.0, 0.0
 
-    def buy(self, symbol: str, target: float, amount: float) -> bool:
+    def buy(
+        self,
+        symbol: str,
+        target: float,
+        amount: float,
+        signal: Signal | None = None,
+    ) -> bool:
         """Market buy with late entry protection."""
         cfg = get_config()
         if amount < cfg.MIN_ORDER_KRW:
@@ -260,12 +295,12 @@ class Account:
                 return False
 
             time.sleep(0.5)
-            fill_price, fill_qty = self._get_fill(order_uuid, price)
+            fill_price, fill_qty, fill_fee = self._get_fill(order_uuid, price)
             for _ in range(2):
                 if fill_qty > 0:
                     break
                 time.sleep(0.5)
-                fill_price, fill_qty = self._get_fill(order_uuid, price)
+                fill_price, fill_qty, fill_fee = self._get_fill(order_uuid, price)
             if fill_qty <= 0:
                 post_qty = self._get_balance_value(symbol, log_error=False)
                 if pre_qty is not None and post_qty is not None:
@@ -293,7 +328,39 @@ class Account:
             self._zero_balance_counts.pop(symbol, None)
             self._pending_buys.pop(symbol, None)
             self._clear_buy_block(symbol)
-            self._logger.log(Trade.buy(symbol, fill_price, fill_qty, amount))
+            post_balance = self._get_balance_value("KRW", log_error=False) or 0.0
+            pos_after = self.positions.get(symbol)
+            signal_data: dict[str, object] = {
+                "target_price": target,
+                "current_price": price,
+                "late_entry_pct": diff,
+                "order_amount_krw": amount,
+            }
+            if signal is not None:
+                signal_data.update(
+                    {
+                        "can_buy": signal.can_buy,
+                        "signal_target_price": signal.target_price,
+                    }
+                )
+            self._logger.log(
+                Trade.buy(
+                    order_id=order_uuid,
+                    symbol=ticker,
+                    price=fill_price,
+                    qty=fill_qty,
+                    amount=fill_price * fill_qty,
+                    fee=fill_fee,
+                    fee_currency="KRW",
+                    signal_data=signal_data,
+                    account_balance_krw=post_balance,
+                    position_after=(
+                        {"qty": pos_after.quantity, "avg_price": pos_after.entry_price}
+                        if pos_after
+                        else {}
+                    ),
+                )
+            )
 
             log.info(f"[{self.name}] BUY {symbol}: {fill_qty:.8f} @ {fill_price:,.0f}")
             send_telegram(
@@ -309,7 +376,7 @@ class Account:
             )
             return False
 
-    def sell(self, symbol: str) -> bool:
+    def sell(self, symbol: str, signal: Signal | None = None) -> bool:
         """Market sell bot's position."""
         pos = self.positions.get(symbol)
         if not pos:
@@ -383,14 +450,14 @@ class Account:
                 return False
 
             time.sleep(0.5)
-            fill_price, fill_qty = self._get_fill(order_uuid, price)
+            fill_price, fill_qty, fill_fee = self._get_fill(order_uuid, price)
             filled_qty = min(qty, fill_qty) if fill_qty > 0 else 0.0
             # Retry loop (matching buy path) — exchange may need time to settle
             for _ in range(2):
                 if filled_qty > 0:
                     break
                 time.sleep(0.5)
-                fill_price, fill_qty = self._get_fill(order_uuid, price)
+                fill_price, fill_qty, fill_fee = self._get_fill(order_uuid, price)
                 filled_qty = min(qty, fill_qty) if fill_qty > 0 else 0.0
             if filled_qty <= 0:
                 post_qty = self._get_balance_value(symbol, log_error=False)
@@ -416,18 +483,35 @@ class Account:
             pnl_pct = (fill_price / pos.entry_price - 1) * 100 if pos.entry_price else 0
             pnl_krw = (fill_price - pos.entry_price) * filled_qty if pos.entry_price else 0
 
+            entry_price = pos.entry_price
+            entry_time = pos.entry_time
+
             # Always remove: VBO sells the full tracked position.
             # Any residual below DUST_THRESHOLD_KRW is exchange rounding and ignored.
             self.positions.remove(symbol)
             self._zero_balance_counts.pop(symbol, None)
+            post_balance = self._get_balance_value("KRW", log_error=False) or 0.0
+            signal_data: dict[str, object] = {
+                "entry_price": entry_price,
+                "entry_time": entry_time,
+                "exit_price": fill_price,
+            }
+            if signal is not None:
+                signal_data["should_sell"] = signal.should_sell
             self._logger.log(
                 Trade.sell(
-                    symbol,
-                    fill_price,
-                    filled_qty,
-                    fill_price * filled_qty,
-                    pnl_pct,
-                    pnl_krw,
+                    order_id=order_uuid,
+                    symbol=ticker,
+                    price=fill_price,
+                    qty=filled_qty,
+                    amount=fill_price * filled_qty,
+                    fee=fill_fee,
+                    fee_currency="KRW",
+                    signal_data=signal_data,
+                    account_balance_krw=post_balance,
+                    position_after={},
+                    profit_pct=pnl_pct,
+                    profit_krw=pnl_krw,
                 )
             )
 

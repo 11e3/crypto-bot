@@ -74,7 +74,8 @@ class TestVBOBotRuntime:
         ):
             await bot._run_account(account)
 
-        account.sell.assert_called_once_with("BTC")
+        account.sell.assert_called_once()
+        assert account.sell.call_args.args[0] == "BTC"
         account.buy.assert_called_once()
 
     @pytest.mark.asyncio
@@ -152,6 +153,7 @@ class TestVBOBotRuntime:
         account = MagicMock()
         account.name = "acc1"
         account.positions.has.return_value = False
+        account.positions.get.return_value = None
         account.balance.return_value = 0.0
 
         async def fake_sleep(seconds: float) -> None:
@@ -182,7 +184,9 @@ class TestVBOBotRuntime:
         account = MagicMock()
         account.name = "acc1"
         account.positions.has.return_value = False
-        account.balance.side_effect = [100000.0]
+        account.positions.get.return_value = None
+        # Two values: initial equity calc + post-buy refresh
+        account.balance.side_effect = [100000.0, 100000.0]
         account.buy.return_value = False
 
         async def fake_sleep(seconds: float) -> None:
@@ -200,7 +204,10 @@ class TestVBOBotRuntime:
         ):
             await bot._run_account(account)
 
-        assert account.balance.call_count == 1
+        # Cash is refreshed unconditionally after each buy attempt
+        # (success or failure); next loop tick won't reach buy because
+        # bot.running is flipped during sleep(CHECK_INTERVAL_SEC).
+        assert account.balance.call_count == 2
 
     @pytest.mark.asyncio
     async def test_run_account_error_path_reports(self) -> None:
