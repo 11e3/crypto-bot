@@ -77,6 +77,7 @@ def daily_chart(
     tr: TrackRecord,
     out: Path,
     flows: Sequence[Flow] = (),
+    label: str = "Live Track Record",
 ) -> Path:
     """Render the daily cumulative-return chart with stats panel."""
     if len(points) < 2:
@@ -91,7 +92,7 @@ def daily_chart(
     ax.fill_between(dates, curve, ymin, alpha=0.08, color=_EQUITY_COLOR)
     ax.axhline(0, color="black", linewidth=0.5, alpha=0.4)
     ax.set_title(
-        f"Live Track Record   {tr.inception.isoformat()} → {tr.as_of.isoformat()}",
+        f"{label}   {tr.inception.isoformat()} → {tr.as_of.isoformat()}",
         fontsize=14,
         loc="left",
         pad=12,
@@ -131,6 +132,7 @@ def tear_sheet(
     ms: MonthlySnapshot,
     out: Path,
     flows: Sequence[Flow] = (),
+    label: str = "Live Track Record",
 ) -> Path:
     """Render the monthly tear-sheet: equity + drawdown + 12m bars + stats."""
     if len(points) < 2:
@@ -150,7 +152,7 @@ def tear_sheet(
     ax_eq.fill_between(dates, curve, ymin, alpha=0.08, color=_EQUITY_COLOR)
     ax_eq.axhline(0, color="black", linewidth=0.5, alpha=0.4)
     ax_eq.set_title(
-        f"Live Track Record   {tr.inception.isoformat()} → {tr.as_of.isoformat()}",
+        f"{label}   {tr.inception.isoformat()} → {tr.as_of.isoformat()}",
         fontsize=14,
         loc="left",
     )
