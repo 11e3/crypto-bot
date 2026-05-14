@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from bot.config import load_env  # noqa: E402
 from bot.performance.charts import daily_chart  # noqa: E402
-from bot.performance.composer import daily_text  # noqa: E402
+from bot.performance.composer import backtest_text, daily_text  # noqa: E402
 from bot.performance.equity import DEFAULT_FLOWS_PATH, DEFAULT_PATH, load, load_flows  # noqa: E402
 from bot.performance.metrics import daily_snapshot, track_record  # noqa: E402
 from bot.performance.twitter_client import TwitterCreds, post_tweet  # noqa: E402
@@ -33,6 +33,11 @@ def main() -> int:
         action="store_true",
         help="Render text + chart but do not call Twitter.",
     )
+    parser.add_argument(
+        "--backtest",
+        action="store_true",
+        help="Label output as Backtest (chart title + [BACKTEST] tweet prefix).",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -42,9 +47,20 @@ def main() -> int:
     flows = load_flows(args.flows_csv)
     snap = daily_snapshot(points, flows)
     tr = track_record(points, flows)
-    text = daily_text(snap)
+    if args.backtest:
+        text = backtest_text(tr)
+        label = "Backtest"
+        chart_prefix = "backtest"
+    else:
+        text = daily_text(snap)
+        label = "Live Track Record"
+        chart_prefix = "daily"
     chart_path = daily_chart(
-        points, tr, args.out_dir / f"daily_{snap.as_of.isoformat()}.png", flows
+        points,
+        tr,
+        args.out_dir / f"{chart_prefix}_{snap.as_of.isoformat()}.png",
+        flows,
+        label=label,
     )
 
     logging.info("Tweet text:\n%s", text)
