@@ -259,6 +259,25 @@ python scripts/post_monthly_tweet.py --equity-csv data/equity_history.csv --dry-
 
 Charts render to `data/output/` without hitting the Twitter API.
 
+## Daily Log Backup to GitHub (Optional)
+
+`scripts/backup_logs_to_github.sh` mirrors a whitelisted slice of the bot's
+runtime artifacts — per-account `trades_<date>.csv`, `equity_history.csv`,
+`flows.csv` — into a separate private repo via SSH. Daily cron commits
+make the track record append-only and externally cross-verifiable by
+`order_id` against Upbit's order history.
+
+The script's header has the full one-time setup (SSH deploy key, host
+alias, clone path). Default cron entry (server is KST):
+
+```cron
+# 09:30 KST = 00:30 UTC — just after the bot's daily snapshot
+30 9 * * * /opt/crypto-bot/scripts/backup_logs_to_github.sh \
+    >> /opt/crypto-bot/logs/github_backup.log 2>&1
+```
+
+Re-runs are no-ops when nothing changed, so over-cron is safe.
+
 ## Project Structure
 
 ```text
@@ -280,6 +299,7 @@ crypto-bot/
 │       ├── composer.py     # Tweet text formatting
 │       └── twitter_client.py
 ├── scripts/
+│   ├── backup_logs_to_github.sh  # Daily mirror of trade/equity CSVs to a private logs repo
 │   ├── liquidate.py
 │   ├── post_daily_tweet.py
 │   └── post_monthly_tweet.py
