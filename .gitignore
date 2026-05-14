@@ -17,3 +17,6 @@ CLAUDE.md
 
 # Rendered tweet artifacts (charts are regenerated each run)
 data/output/
+
+# Backtest equity CSVs (user-provided, not part of the repo)
+data/backtest_*.csv
