@@ -26,7 +26,16 @@ from bot.performance.twitter_client import TwitterCreds, post_tweet  # noqa: E40
 def main() -> int:
     parser = argparse.ArgumentParser(description="Post the daily track-record tweet.")
     parser.add_argument("--equity-csv", type=Path, default=DEFAULT_PATH)
-    parser.add_argument("--flows-csv", type=Path, default=DEFAULT_FLOWS_PATH)
+    parser.add_argument(
+        "--flows-csv",
+        type=Path,
+        default=None,
+        help=(
+            "Flows CSV path. Default: data/flows.csv in live mode, "
+            "none in --backtest mode (backtest series is assumed already "
+            "flow-adjusted; pass an explicit path to opt in)."
+        ),
+    )
     parser.add_argument("--out-dir", type=Path, default=Path("data/output"))
     parser.add_argument(
         "--dry-run",
@@ -43,8 +52,15 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     load_env()
 
+    if args.flows_csv is not None:
+        flows_path = args.flows_csv
+    elif args.backtest:
+        flows_path = None
+    else:
+        flows_path = DEFAULT_FLOWS_PATH
+
     points = load(args.equity_csv)
-    flows = load_flows(args.flows_csv)
+    flows = load_flows(flows_path) if flows_path is not None else []
     snap = daily_snapshot(points, flows)
     tr = track_record(points, flows)
     if args.backtest:
