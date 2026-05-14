@@ -20,3 +20,7 @@ data/output/
 
 # Backtest equity CSVs (user-provided, not part of the repo)
 data/backtest_*.csv
+
+# Runtime equity/flows data (live; test runs can also create these)
+data/equity_history.csv
+data/flows.csv

@@ -48,7 +48,9 @@ class TestAccount:
     def test_buy_success(self) -> None:
         account = self._make_account()
         account._api.buy_market_order.return_value = {"uuid": "buy-uuid"}
-        account._get_fill = MagicMock(return_value=(50000.0, 0.1))
+        account._get_fill = MagicMock(return_value=(50000.0, 0.1, 25.0))
+        # After positions.add, the bot reads back position_after — give it a real Position
+        account.positions.get.return_value = Position("BTC", 0.1, 50000.0, "t")
 
         with (
             patch("bot.account.get_config") as mock_cfg,
@@ -129,7 +131,7 @@ class TestAccount:
         account.positions.get.return_value = Position("BTC", 0.1, 50000.0, "t")
         account._api.get_balance.return_value = 0.5  # wallet has extra manual position
         account._api.sell_market_order.return_value = {"uuid": "order-uuid"}
-        account._get_fill = MagicMock(return_value=(55000.0, 0.5))
+        account._get_fill = MagicMock(return_value=(55000.0, 0.5, 0.0))
 
         with (
             patch("bot.account.get_price", return_value=55000.0),
@@ -148,7 +150,7 @@ class TestAccount:
         account.positions.get.return_value = Position("BTC", 0.5, 50000.0, "t")
         account._api.get_balance.return_value = 0.5
         account._api.sell_market_order.return_value = {"uuid": "order-uuid"}
-        account._get_fill = MagicMock(return_value=(55000.0, 0.5))
+        account._get_fill = MagicMock(return_value=(55000.0, 0.5, 0.0))
 
         with (
             patch("bot.account.get_price", return_value=55000.0),
@@ -208,7 +210,7 @@ class TestAccount:
             "trades": [{"funds": "10000", "volume": "0.2"}],
         }
 
-        price, qty = account._get_fill("uuid", 50000.0)
+        price, qty, _fee = account._get_fill("uuid", 50000.0)
 
         assert qty == 0.2
         assert price == 50000.0
@@ -222,7 +224,7 @@ class TestAccount:
             "executed_volume": "0.1",
         }
 
-        price, qty = account._get_fill("uuid", 50000.0)
+        price, qty, _fee = account._get_fill("uuid", 50000.0)
 
         assert price == 51000.0
         assert qty == 0.1
@@ -236,7 +238,7 @@ class TestAccount:
             "executed_volume": "0.05",
         }
 
-        price, qty = account._get_fill("uuid", 50000.0)
+        price, qty, _fee = account._get_fill("uuid", 50000.0)
 
         assert price == 50000.0  # fallback
         assert qty == 0.0  # no fill reported until terminal
@@ -245,7 +247,7 @@ class TestAccount:
         account = self._make_account()
         account._api.get_order.side_effect = RuntimeError("boom")
 
-        price, qty = account._get_fill("uuid", 50000.0)
+        price, qty, _fee = account._get_fill("uuid", 50000.0)
 
         assert price == 50000.0
         assert qty == 0.0
@@ -281,7 +283,7 @@ class TestAccount:
     def test_buy_returns_false_when_fill_unavailable(self) -> None:
         account = self._make_account()
         account._api.buy_market_order.return_value = {"uuid": "buy-uuid"}
-        account._get_fill = MagicMock(return_value=(50000.0, 0.0))
+        account._get_fill = MagicMock(return_value=(50000.0, 0.0, 0.0))
         account._get_balance_value = MagicMock(side_effect=[0.0, 0.0])
         with (
             patch("bot.account.get_config") as mock_cfg,
@@ -331,7 +333,8 @@ class TestAccount:
             "pre_qty": 0.0,
             "created_at": 1000.0,
         }
-        account._get_fill = MagicMock(return_value=(50000.0, 0.1))
+        account._get_fill = MagicMock(return_value=(50000.0, 0.1, 0.0))
+        account.positions.get.return_value = Position("BTC", 0.1, 50000.0, "t")
 
         with patch("bot.account.send_telegram"):
             account.reconcile_pending_buys()
@@ -350,7 +353,8 @@ class TestAccount:
             "pre_qty": 0.0,
             "created_at": 1000.0,
         }
-        account._get_fill = MagicMock(return_value=(55000.0, 0.05))
+        account._get_fill = MagicMock(return_value=(55000.0, 0.05, 0.0))
+        account.positions.get.return_value = Position("BTC", 0.05, 55000.0, "t")
 
         with patch("bot.account.send_telegram"):
             account.reconcile_pending_buys()
@@ -368,7 +372,7 @@ class TestAccount:
             "created_at": 0.0,
         }
         account._buy_block_until["BTC"] = 9999.0
-        account._get_fill = MagicMock(return_value=(50000.0, 0.0))
+        account._get_fill = MagicMock(return_value=(50000.0, 0.0, 0.0))
         account._is_order_closed_without_fill = MagicMock(return_value=False)
 
         with patch("bot.account.send_telegram_error") as mock_error:
@@ -388,7 +392,7 @@ class TestAccount:
             "created_at": py_time.time(),
         }
         account._buy_block_until["BTC"] = 9999.0
-        account._get_fill = MagicMock(return_value=(50000.0, 0.0))
+        account._get_fill = MagicMock(return_value=(50000.0, 0.0, 0.0))
         account._is_order_closed_without_fill = MagicMock(return_value=True)
 
         with patch("bot.account.send_telegram_error") as mock_error:
@@ -401,8 +405,10 @@ class TestAccount:
     def test_buy_fallback_uses_balance_delta_not_total_balance(self) -> None:
         account = self._make_account()
         account._api.buy_market_order.return_value = {"uuid": "buy-uuid"}
-        account._get_fill = MagicMock(return_value=(50000.0, 0.0))
-        account._get_balance_value = MagicMock(side_effect=[0.4, 0.5])  # existing manual 0.4 + bought 0.1
+        account._get_fill = MagicMock(return_value=(50000.0, 0.0, 0.0))
+        # Side effects in order: pre-buy qty, post-buy qty (delta calc), post-trade KRW for log row
+        account._get_balance_value = MagicMock(side_effect=[0.4, 0.5, 100_000.0])
+        account.positions.get.return_value = Position("BTC", 0.1, 50000.0, "t")
 
         with (
             patch("bot.account.get_config") as mock_cfg,

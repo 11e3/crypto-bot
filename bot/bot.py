@@ -115,7 +115,7 @@ class VBOBot:
                             entry_dt = entry_dt.replace(tzinfo=KST)
                         if entry_dt >= session_start:
                             continue
-                        await asyncio.to_thread(account.sell, symbol)
+                        await asyncio.to_thread(account.sell, symbol, sig)
                     sell_checked_for_date = True
 
                 # Collect buy candidates
@@ -157,7 +157,9 @@ class VBOBot:
                         amount = min(alloc, cash * 0.99)
                         if amount <= 0:
                             continue
-                        await asyncio.to_thread(account.buy, symbol, target, amount)
+                        await asyncio.to_thread(
+                            account.buy, symbol, target, amount, sigs.get(symbol)
+                        )
                         cash = await asyncio.to_thread(account.balance, "KRW")
                         await asyncio.sleep(cfg.ORDER_DELAY_SEC)
 

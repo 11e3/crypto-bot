@@ -97,10 +97,16 @@ class TestTradingFlow:
                 logger.log_dir = temp_logs_dir
 
                 trade = Trade.buy(
-                    symbol="BTC",
+                    order_id="integration-buy-uuid",
+                    symbol="KRW-BTC",
                     price=signal.target_price,
                     qty=0.001,
                     amount=signal.target_price * 0.001,
+                    fee=signal.target_price * 0.001 * 0.0005,
+                    fee_currency="KRW",
+                    signal_data={"target_price": signal.target_price},
+                    account_balance_krw=99_000.0,
+                    position_after={"qty": 0.001, "avg_price": signal.target_price},
                 )
                 logger.log(trade)
 
@@ -157,10 +163,16 @@ class TestTradingFlow:
         logger.log_dir = temp_logs_dir
 
         trade = Trade.sell(
-            symbol="BTC",
+            order_id="integration-sell-uuid",
+            symbol="KRW-BTC",
             price=sell_price,
             qty=position.quantity,
             amount=sell_price * position.quantity,
+            fee=sell_price * position.quantity * 0.0005,
+            fee_currency="KRW",
+            signal_data={"entry_price": position.entry_price, "exit_price": sell_price},
+            account_balance_krw=55.0,
+            position_after={},
             profit_pct=profit_pct,
             profit_krw=profit_krw,
         )
