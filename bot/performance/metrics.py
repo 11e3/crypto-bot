@@ -7,9 +7,14 @@ equity jump 10M; the NAV stays put.
 NAV construction:
 
     NAV[0]  = 1.0
-    flow_i  = sum of flows in (points[i-1].date, points[i].date]
+    flow_i  = sum of flows with date in [points[i-1].date, points[i].date)
     r_i     = (equity[i] − flow_i) / equity[i-1] − 1
     NAV[i]  = NAV[i-1] * (1 + r_i)
+
+Flow.date is the UTC date the flow settled (see `flow_sync.py`). Snapshots
+are taken at 00:00 UTC daily, so a flow settled on date D happens between
+the snapshot dated D (pre-flow state) and the snapshot dated D+1 (post-flow
+state), and therefore appears in the half-open interval `[D, D+1)`.
 
 All return ratios (today / MTD / YTD / total / monthly bars / drawdowns)
 are derived from NAV — that's the "TWR" guarantee.
@@ -120,9 +125,13 @@ def nav_series(
 ) -> list[float]:
     """Time-weighted NAV series, NAV[0] = 1.0.
 
-    Flow on `points[0].date` is treated as starting capital (does not
-    affect any return). Flows on later dates are subtracted from that
-    day's equity change before computing the day's return.
+    Flow.date is the UTC settlement date. The snapshot dated D is taken at
+    00:00 UTC on D, so a flow with date D was settled *after* that snapshot
+    and is first reflected in the snapshot dated D+1. To attribute the flow
+    to the right snapshot transition we match in `[prev.date, cur.date)`.
+
+    A flow with date < points[0].date falls outside every interval and is
+    therefore ignored — it was already baked into the starting equity.
     """
     if not points:
         return []
@@ -132,10 +141,12 @@ def nav_series(
     for i in range(1, len(points)):
         prev_eq = points[i - 1].equity
         cur_eq = points[i].equity
-        # Sum flows in (prev.date, cur.date] — handles gaps in snapshots.
+        # Sum flows in [prev.date, cur.date) — flows that settled between
+        # the prev snapshot (00:00 UTC prev.date) and the cur snapshot
+        # (00:00 UTC cur.date). Handles gaps in snapshots.
         flow_in_period = 0.0
-        d = points[i - 1].date + timedelta(days=1)
-        while d <= points[i].date:
+        d = points[i - 1].date
+        while d < points[i].date:
             flow_in_period += flow_map.get(d, 0.0)
             d += timedelta(days=1)
         r = (cur_eq - flow_in_period) / prev_eq - 1 if prev_eq > 0 else 0.0

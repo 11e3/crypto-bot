@@ -1,7 +1,9 @@
 # Crypto Bot
 
 A live-trading VBO (Volatility Breakout) bot for Upbit KRW markets.
-Supports multi-account, daily signal caching, position persistence, Telegram alerts, and Docker health checks.
+Multi-account execution, daily signal caching, position persistence,
+Telegram alerts, single-instance guard, Docker healthcheck, and an
+automated Twitter track-record pipeline.
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![Docker](https://img.shields.io/badge/Docker-slim-blue.svg)](https://hub.docker.com/)
@@ -10,7 +12,7 @@ Supports multi-account, daily signal caching, position persistence, Telegram ale
 
 ## Live Trading Track Record
 
-Real account performance based on Upbit money-weighted return.
+Real-account performance based on Upbit money-weighted return.
 
 | Year | Period | Cumulative Return | Cumulative P&L | Avg. Capital |
 |---|---|---|---|---|
@@ -33,45 +35,63 @@ Real account performance based on Upbit money-weighted return.
 
 ## Key Features
 
-- Live trading on Upbit KRW pairs (`pyupbit`)
+- Live trading on Upbit KRW pairs ([`pyupbit`](https://github.com/sharebook-kr/pyupbit))
 - Simultaneous multi-account execution (`ACCOUNT_1..N`)
-- Daily signal recalculation at 09:00 KST (`DailySignals`)
-- Per-account state file persistence
+- Daily VBO signal recalculation at 09:00 KST (`DailySignals`, fail-closed)
+- Per-account state persistence: positions, pending buys, retry cooldowns
 - Telegram trade/error notifications with key-based cooldown throttling
-- Docker heartbeat-based health check
+- Single-instance guard via PID file (hostname-scoped, ignores stale containers)
+- Docker heartbeat healthcheck
+- Rich, audit-grade trade CSV (order_id, strategy version, signal data, fees, post-trade state)
+- Optional Twitter live-track-record automation (daily + monthly tear-sheets)
+- Optional daily log mirroring to a private GitHub logs repo
 
-## Strategy Summary (VBO V1.1)
+## Strategy Summary (VBO v1.1)
 
-Core logic is implemented in `bot/market.py` and `bot/bot.py`.
+Core logic lives in [bot/market.py](bot/market.py) and [bot/bot.py](bot/bot.py).
 
-| Parameter | Rule |
+| Item | Rule |
 |---|---|
 | Entry target | `today_open + (prev_high - prev_low) * NOISE_RATIO` |
-| Entry filter | Previous day BTC close `> BTC_MA` |
+| Entry filter | Previous day BTC close `> SMA(BTC_MA)` (BTC bull market filter) |
 | Buy trigger | Current price `>= target_price` |
-| Late entry guard | Reject buy if price is more than `+LATE_ENTRY_PCT` above target |
-| Exit signal | Previous day coin close `<= EMA(MA_SHORT)`; re-entry allowed same day if price breaks target again |
-| Capital allocation | `equity / symbol_count`; order uses `min(alloc, cash * 0.99)` |
+| Late entry guard | Reject buy if price is more than `+LATE_ENTRY_PCT` above target (asymmetric: below-target buys still execute at target breach) |
+| Exit signal | Previous day coin close `<= EMA(MA_SHORT)` → sell at 09:00 KST opening |
+| Opening sell timing | Runs **exactly once per trading day** when daily signals first arrive; positions entered during the current session are never sold intra-day |
+| Re-entry | Allowed within the same day if signal still buys and price breaks the target again after the morning sell |
+| Capital allocation | `equity / len(SYMBOLS)`; per order amount = `min(alloc, cash * 0.99)`; cash refreshed between buys |
+
+`equity` is computed from `cash + Σ tracked_qty * current_price` so manual
+deposits the bot didn't fill are included as cash but coin balances outside
+tracked positions are not double-counted.
 
 ## Runtime Behavior
 
-When `bot.py` starts:
+`bot.py` startup:
 
-1. Load `.env` (`load_env`)
-2. Configure logging format (`LOG_FORMAT=text|json`)
-3. Start `VBOBot().run()`
+1. Load `.env` ([`load_env`](bot/config.py))
+2. Configure logging (`LOG_FORMAT=text|json`)
+3. Acquire single-instance lock at `logs/.pid` (format `hostname:pid`); stale
+   files from a previous container/host are auto-replaced. Duplicate live
+   instances exit immediately with a Telegram alert.
+4. Send a startup daily report (so operators see current state immediately)
+5. Start `VBOBot().run()`
 
-Main loop (per account, default 1-second interval):
+Per-account loop (1 s default interval):
 
-1. Attempt recovery of unresolved pending buys
-2. Fetch daily signals (recalculate if needed)
-3. Liquidate positions meeting sell conditions first
-4. Collect buy candidates and execute market buys
+1. Reconcile any unresolved pending buys (recover fills the exchange didn't ACK in time)
+2. Fetch / recalculate daily signals (fail-closed if stale across trading-day rollover)
+3. **Opening sell** — once per session, at 09:00 KST when signals first land
+4. Collect buy candidates and execute sized market buys
 
-Scheduler:
+Background tasks:
 
-- 09:00–09:01 KST: Send daily report once
-- Every 30 seconds: Update `logs/.heartbeat`
+- **Heartbeat** every 30 s → `logs/.heartbeat` (Docker healthcheck reads it)
+- **Daily report scheduler** sends a Telegram report at 09:00–09:01 KST and
+  triggers the equity snapshot + Upbit flow sync used by the Twitter pipeline.
+
+Shutdown: `SIGINT` / `SIGTERM` flips `running=False`, the loop drains, the PID
+file is removed, and a "Bot Stopped" Telegram is sent.
 
 ## Quick Start
 
@@ -79,7 +99,7 @@ Scheduler:
 
 ```bash
 pip install .
-cp .env.example .env
+cp .env.example .env  # fill in keys
 python bot.py
 ```
 
@@ -90,16 +110,19 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
-To update code only:
+Code-only update:
 
 ```bash
 git pull
 docker compose restart
 ```
 
+The compose file mounts `./logs`, `./data`, `./bot`, and `./bot.py`. Logs and
+data survive container rebuilds; code mounts are read-only.
+
 ## Environment Variables (`.env`)
 
-See `.env.example` for a full example.
+Full example: [.env.example](.env.example).
 
 ### Accounts (required: at least 1)
 
@@ -109,87 +132,152 @@ ACCOUNT_1_ACCESS_KEY=...
 ACCOUNT_1_SECRET_KEY=...
 ```
 
-Add additional accounts as `ACCOUNT_2_*`, `ACCOUNT_3_*`, etc.
+Add additional accounts as `ACCOUNT_2_*`, `ACCOUNT_3_*`, ... The loader stops
+after 3 consecutive empty slots; an account with partial credentials is
+skipped with a warning.
 
 ### Strategy / Notifications / Logging
 
 ```env
-SYMBOLS=BTC,ETH
-MA_SHORT=5
-BTC_MA=20
-NOISE_RATIO=0.5
+SYMBOLS=BTC,ETH      # comma-separated, no spaces
+MA_SHORT=5           # EMA period for the exit signal
+BTC_MA=20            # SMA period for the BTC bull-market entry filter
+NOISE_RATIO=0.5      # 0 < ratio <= 1 (warns outside 0.1–0.9)
 
 TELEGRAM_BOT_TOKEN=...
 TELEGRAM_CHAT_ID=...
 
-# LOG_FORMAT=json
+# LOG_FORMAT=json    # default: text
 ```
 
-### Code Constants (`bot/config.py`)
+### Twitter pipeline (optional)
 
-- `MIN_ORDER_KRW=5000`
-- `FEE=0.0005`
-- `CHECK_INTERVAL_SEC=1`
-- `ORDER_DELAY_SEC=0.2`
-- `LATE_ENTRY_PCT=1.0`
-- `API_RETRY_COUNT=3`, `API_RETRY_DELAY=1.0`
+```env
+TWITTER_API_KEY=...
+TWITTER_API_SECRET=...
+TWITTER_ACCESS_TOKEN=...
+TWITTER_ACCESS_SECRET=...
+
+# Restrict the tweeted snapshot to a subset of accounts. Defaults to ALL.
+# TWITTER_TRACK_ACCOUNTS=sub
+```
+
+### Code constants ([bot/config.py](bot/config.py))
+
+| Constant | Value |
+|---|---|
+| `MIN_ORDER_KRW` | 5000 |
+| `FEE` | 0.0005 |
+| `CHECK_INTERVAL_SEC` | 1 |
+| `ORDER_DELAY_SEC` | 0.2 |
+| `LATE_ENTRY_PCT` | 1.0 |
+| `API_RETRY_COUNT` | 3 |
+| `API_RETRY_DELAY` | 1.0 |
+| Order rate limit | 8 req/s (Upbit limit: 10) |
+| Quotation rate limit | 25 req/s (Upbit limit: 30) |
+
+Account-level safety constants ([bot/account.py](bot/account.py)):
+
+| Constant | Value | Purpose |
+|---|---|---|
+| `ZERO_BALANCE_RETRY_LIMIT` | 3 | Drop tracked position after this many zero-balance reads in a row |
+| `BUY_RETRY_COOLDOWN_SEC` | 300 | Per-symbol pause after a failed/ambiguous buy |
+| `PENDING_BUY_TIMEOUT_SEC` | 1800 | Give up on a pending buy after 30 min if still unresolved |
+| `DUST_THRESHOLD_KRW` | 1000 | Residual below this is exchange rounding; position is dropped |
 
 ## State Files / Log Structure
 
 ```text
 logs/
-├── .heartbeat
+├── .heartbeat                       # epoch seconds, refreshed every 30s
+├── .pid                             # "hostname:pid" single-instance lock
 ├── {account}/
-│   ├── positions.json
-│   ├── runtime_state.json
-│   └── trades_YYYY-MM-DD.csv
+│   ├── positions.json               # bot-tracked positions only
+│   ├── runtime_state.json           # pending_buys, buy_block_until, zero_balance_counts
+│   ├── trades_YYYY-MM-DD.csv        # one file per UTC day
+│   └── trades_YYYY-MM-DD.v1.csv     # rotated when header schema changes
+data/
+├── equity_history.csv               # daily total-equity snapshots
+└── flows.csv                        # KRW deposits/withdraws (auto-synced from Upbit)
 ```
 
-- `positions.json`: Only positions tracked by the bot
-- `runtime_state.json`: Runtime state including pending buys, buy cooldowns, and zero-balance retry counts
-- `trades_*.csv`: Trade execution log
+### Trade CSV schema
 
-CSV fields:
-`timestamp,date,action,symbol,price,quantity,amount,profit_pct,profit_krw`
+Rich, audit-grade schema (one row per fill). Each row is independently
+verifiable against Upbit's order history via `order_id`:
+
+```
+timestamp, date, order_id, strategy_name, strategy_version,
+symbol, side, order_type, price, qty, amount, fee, fee_currency,
+signal_data, account_balance_krw, position_after,
+profit_pct, profit_krw, is_live, notes
+```
+
+- `strategy_version` = short git SHA captured at process start (resolves to
+  `"unknown"` when running off-repo, e.g. inside a built image).
+- `signal_data` and `position_after` are JSON strings.
+- `profit_pct` / `profit_krw` are blank on BUY rows.
+- `notes` distinguishes special cases: `"pending-buy recovered"`,
+  `"manual liquidation"` (from `liquidate.py`), and free-form comments.
+- If the file exists with an outdated header on startup, it's rotated to
+  `trades_<date>.vN.csv` (old data preserved) and a fresh file is started.
 
 ## Operational Reliability
 
-- Separate rate limits for trading API calls
-  - Orders: `8 req/s`
-  - Ticker: `25 req/s`
-- Exponential backoff retry on API failure
-- Fail-closed on signal recalculation failure (stale signals not used on new trading day)
-- `SIGINT`/`SIGTERM` handling
-- Buys with ambiguous fill quantity saved as pending and recovered on restart
-- Sells liquidate only bot-tracked quantity, not the entire wallet balance
+- **Single-instance guard**: PID file scoped by hostname so a stale file from
+  a dead container is auto-replaced, but two live containers on the same host
+  refuse to both start.
+- **Separate rate limits** for order vs. quotation endpoints.
+- **Exponential backoff** on transient API failures.
+- **Fail-closed signals**: across a 09:00 KST trading-day rollover, the bot
+  refuses to trade on stale signals and retries recalculation every 30 s.
+- **Pending buy recovery**: if a buy is filled but the exchange returns no
+  fill detail in time, the order is persisted as pending. The next loop tick
+  reconciles via `get_order` and/or pre/post-balance diff and materializes the
+  position. After `PENDING_BUY_TIMEOUT_SEC` (or a confirmed terminal
+  no-fill), the pending is cleared and an alert is sent.
+- **Double-sell prevention**: when a sell is submitted but the fill reply is
+  ambiguous, the position is removed from the tracker (a stuck residual is a
+  smaller blast radius than re-submitting a sell).
+- **Dust guard**: residuals below `DUST_THRESHOLD_KRW` (post-fee exchange
+  rounding) are dropped without an order.
+- **Sell quantity = full wallet balance** for the symbol — coins purchased
+  manually outside the bot are liquidated together. If you don't want this,
+  hold manual positions in a separate account.
+- **Graceful shutdown** on `SIGINT` / `SIGTERM`.
+- **Telegram error throttle**: same-keyed errors collapse within a 300 s
+  cooldown so a flapping condition doesn't spam.
 
 ## Testing / Quality
 
 ```bash
-pip install .[dev]
-pytest
-ruff check .
-mypy bot
+pip install -e ".[dev]"
+pytest                       # 202 tests collected
+ruff check . && ruff format --check .
+mypy bot --ignore-missing-imports
 ```
 
-127 tests are collected via `pytest --collect-only -q`.
+CI runs lint, mypy, the test matrix (Python 3.10/3.11/3.12), a Docker build,
+and a Bandit security scan on every push to `main` / `develop` and on PRs to
+`main`. See [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
 ## Emergency Liquidation Script
 
 ```bash
-# Simulation (default)
-python scripts/liquidate.py
-
-# Live market liquidation
-python scripts/liquidate.py --execute
+python scripts/liquidate.py            # dry run (default)
+python scripts/liquidate.py --execute  # actually sell
 ```
+
+Live runs append a row to the standard trade CSV with `notes="manual
+liquidation"` so the daily backup and Twitter pipeline see manual sells in
+the same schema as automated ones. Skips dust positions worth `< 5000 KRW`.
 
 ## Live Track Record on Twitter (Optional)
 
-Automates posting daily / monthly performance updates to Twitter (X) from an
-equity history CSV. Daily-changing metrics live in the tweet body; slow-changing
-metrics (CAGR, Sharpe, Calmar, Max DD, Inception, Total) live on the chart —
-so a new visitor grasps the whole track record from one image.
+Posts daily / monthly performance updates from a CSV-backed equity history.
+Daily-changing metrics live in the tweet body; slow-changing aggregates
+(CAGR, Sharpe, Calmar, Max DD, Inception, Total) live on the chart — so a
+new visitor grasps the whole track record from a single image.
 
 ### Data sources
 
@@ -201,8 +289,8 @@ date,equity
 2024-01-02,17050000.00
 ```
 
-`data/flows.csv` — capital flows (deposits + / withdrawals −) so the TWR
-calculation can isolate trading P&L from inflows/outflows:
+`data/flows.csv` — capital flows (deposits + / withdrawals −) so TWR can
+isolate trading P&L from inflows/outflows:
 
 ```csv
 date,flow_krw,note,upbit_uuid
@@ -210,65 +298,74 @@ date,flow_krw,note,upbit_uuid
 2024-06-20,-1001000.00,withdraw (Main),...
 ```
 
-Both CSVs are written automatically by the bot's daily report:
-- Equity snapshot via `append_snapshot()` (idempotent per UTC day).
-- Flows via `sync_flows()`, which pulls Upbit `/v1/deposits` + `/v1/withdraws`
-  and dedupes by Upbit's UUID. ACCEPTED KRW entries only.
+Both CSVs are auto-written by the bot's daily report:
 
-By default, the snapshot sums equity across all configured accounts. To track
-only a subset (e.g. publish a sub-account while keeping the main account
-private), set `TWITTER_TRACK_ACCOUNTS=name1,name2` in `.env`.
+- Equity via `append_snapshot()` — idempotent per UTC day.
+- Flows via `sync_flows()` — pulls Upbit `/v1/deposits` + `/v1/withdraws`,
+  dedupes by Upbit's UUID, ACCEPTED KRW entries only. Sign convention:
+  deposit `flow_krw = +(amount − fee)`, withdraw `flow_krw = −(amount + fee)`.
+
+By default the snapshot sums equity across all configured accounts. Set
+`TWITTER_TRACK_ACCOUNTS=name1,name2` in `.env` to publish only a subset
+(e.g. a sub-account as a public track record while keeping Main private).
+
+Example seeds are checked in as `data/equity_history.example.csv` and
+`data/flows.example.csv`.
 
 ### Tweet schedule
 
 | Trigger | Workflow | Contents |
 |---|---|---|
-| 00:00 UTC daily | `.github/workflows/twitter-daily.yml` | `Today / MTD / YTD / DD from peak` + equity curve with stats panel |
-| 00:05 UTC, day 1 | `.github/workflows/twitter-monthly.yml` | `Month / YTD` + full tear-sheet (equity, drawdown, last-12-months bars, stats) |
+| 00:00 UTC daily | [twitter-daily.yml](.github/workflows/twitter-daily.yml) | `Today / MTD / YTD / DD from peak` + cumulative-return chart with stats panel |
+| 00:05 UTC, day 1 | [twitter-monthly.yml](.github/workflows/twitter-monthly.yml) | `Month / YTD` + full tear-sheet (cumulative return, drawdown, last-12-months bars, stats) |
 
 Quarterly / half-year / annual posts are intended to be hand-written with a
 retrospective comment.
 
 All return metrics are **time-weighted (TWR)**: capital flows are subtracted
-from equity changes before computing returns. A 10M KRW deposit doesn't show
-as a +100% day. The plotted curve is **cumulative return (%)** — currency-free,
-so no chart/tweet ever exposes the actual account balance.
+from equity changes before computing returns, so a 10M KRW deposit doesn't
+show as a +100% day. The plotted curve is **cumulative return (%)** —
+currency-free, so no chart/tweet ever exposes the actual account balance.
 
-The two drawdown metrics are deliberately separated:
+Two drawdown metrics are deliberately separated:
 
-- **DD from peak** (daily tweet) — current NAV vs. all-time-high NAV. Dynamic,
-  often 0% when at ATH.
-- **Max DD** (stats panel) — worst historical peak-to-trough on NAV. Static
-  once realized; withdrawal-induced equity drops do NOT count.
+- **DD from peak** (daily tweet body) — current NAV vs. all-time-high NAV.
+  Dynamic, often 0% when at ATH.
+- **Max DD** (stats panel) — worst historical peak-to-trough on the NAV
+  series. Static once realized; withdrawal-induced equity drops do NOT count.
 
 ### Setup
 
 ```bash
-pip install ".[twitter]"
+pip install -e ".[twitter]"
 ```
 
-Set GitHub Actions secrets (from a Twitter app with Read+Write):
+GitHub Actions secrets (Twitter app with Read+Write):
 `TWITTER_API_KEY`, `TWITTER_API_SECRET`, `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_SECRET`.
 
 ### Local dry-run
 
 ```bash
-python scripts/post_daily_tweet.py --equity-csv data/equity_history.csv --dry-run
+python scripts/post_daily_tweet.py   --equity-csv data/equity_history.csv --dry-run
 python scripts/post_monthly_tweet.py --equity-csv data/equity_history.csv --dry-run
+
+# Render a backtest series (headline aggregates instead of today's noise,
+# chart labeled "Backtest", flows.csv auto-load disabled):
+python scripts/post_daily_tweet.py --equity-csv bt.csv --backtest --dry-run
 ```
 
 Charts render to `data/output/` without hitting the Twitter API.
 
 ## Daily Log Backup to GitHub (Optional)
 
-`scripts/backup_logs_to_github.sh` mirrors a whitelisted slice of the bot's
-runtime artifacts — per-account `trades_<date>.csv`, `equity_history.csv`,
-`flows.csv` — into a separate private repo via SSH. Daily cron commits
-make the track record append-only and externally cross-verifiable by
-`order_id` against Upbit's order history.
+[`scripts/backup_logs_to_github.sh`](scripts/backup_logs_to_github.sh) mirrors
+a whitelisted slice of runtime artifacts — per-account `trades_<date>.csv`,
+`equity_history.csv`, `flows.csv` — into a separate private repo via SSH.
+Daily cron commits make the track record append-only and externally
+cross-verifiable by `order_id` against Upbit's order history.
 
-The script's header has the full one-time setup (SSH deploy key, host
-alias, clone path). Default cron entry (server is KST):
+The script's header documents the one-time setup (SSH deploy key, host
+alias, clone path). Default cron entry (server in KST):
 
 ```cron
 # 09:30 KST = 00:30 UTC — just after the bot's daily snapshot
@@ -282,37 +379,45 @@ Re-runs are no-ops when nothing changed, so over-cron is safe.
 
 ```text
 crypto-bot/
-├── bot.py
+├── bot.py                          # entry point
 ├── bot/
-│   ├── account.py
-│   ├── bot.py
-│   ├── config.py
-│   ├── logger.py
-│   ├── market.py
-│   ├── tracker.py
-│   ├── utils.py
-│   └── performance/        # Twitter track-record automation
-│       ├── equity.py       # CSV history + flows loader + writers
-│       ├── flow_sync.py    # Pulls Upbit deposits/withdraws into flows.csv
-│       ├── metrics.py      # TWR-based CAGR/Sharpe/Calmar/MDD on NAV series
-│       ├── charts.py       # Daily chart + monthly tear-sheet (NAV-scaled)
-│       ├── composer.py     # Tweet text formatting
+│   ├── __init__.py
+│   ├── account.py                  # Upbit account: buy/sell/reconcile/state
+│   ├── bot.py                      # multi-account loop, scheduler, PID guard
+│   ├── config.py                   # env loader, Config, rate limiters, JSON logger
+│   ├── logger.py                   # rich Trade dataclass + CSV writer w/ rotation
+│   ├── market.py                   # price fetch + DailySignals (VBO calc)
+│   ├── tracker.py                  # PositionTracker — bot-managed positions only
+│   ├── utils.py                    # Telegram send + keyed error throttle
+│   └── performance/                # Twitter track-record pipeline
+│       ├── equity.py               # CSV history + flows loader/writer (atomic)
+│       ├── flow_sync.py            # Upbit deposits/withdraws → flows.csv
+│       ├── metrics.py              # NAV/TWR: CAGR, Sharpe, Calmar, MDD, MTD/YTD
+│       ├── charts.py               # daily chart + monthly tear-sheet
+│       ├── composer.py             # tweet text formatting
 │       └── twitter_client.py
 ├── scripts/
-│   ├── backup_logs_to_github.sh  # Daily mirror of trade/equity CSVs to a private logs repo
-│   ├── liquidate.py
+│   ├── liquidate.py                # emergency liquidation (dry-run by default)
 │   ├── post_daily_tweet.py
-│   └── post_monthly_tweet.py
+│   ├── post_monthly_tweet.py
+│   └── backup_logs_to_github.sh    # daily mirror to private logs repo
 ├── tests/
-│   ├── unit/
-│   └── integration/
-├── Dockerfile
-├── docker-compose.yml
-└── pyproject.toml
+│   ├── conftest.py
+│   ├── unit/                       # bot/* + performance/* unit tests
+│   └── integration/                # end-to-end bot flow
+├── data/
+│   ├── equity_history.example.csv
+│   └── flows.example.csv
+├── .github/workflows/              # CI + twitter-daily + twitter-monthly
+├── Dockerfile                      # multi-stage, python:3.12-slim
+├── docker-compose.yml              # logs + data volumes; bot/* mounted RO
+└── pyproject.toml                  # ruff + mypy + pytest config
 ```
 
 ## Disclaimer
 
 - Test with small amounts before live trading.
-- The Upbit API key requires at minimum "View assets" and "Place orders" permissions.
-- All investment decisions and resulting profits or losses are the user's sole responsibility.
+- The Upbit API key requires at minimum "View assets" and "Place orders"
+  permissions. Withdrawal permission is NOT used or required.
+- All investment decisions and resulting profits or losses are the user's
+  sole responsibility.

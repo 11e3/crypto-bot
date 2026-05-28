@@ -191,47 +191,65 @@ class TestNavSeriesWithFlows:
     """A deposit/withdrawal must NOT change the NAV — TWR isolates trading P&L."""
 
     def test_deposit_does_not_move_nav(self) -> None:
-        # Day 1: 100 (start). Day 2: 100 + 50 deposit = 150, no trading.
-        # NAV should stay at 1.0 (no return earned).
+        # Snapshot 1/1: 100 (start). Deposit 50 settles during 1/1 UTC.
+        # Snapshot 1/2: 150 (post-deposit, no trading). NAV stays at 1.0.
         pts = [
             EquityPoint(date(2024, 1, 1), 100.0),
             EquityPoint(date(2024, 1, 2), 150.0),
         ]
-        flows = [Flow(date(2024, 1, 2), 50.0, "deposit")]
+        flows = [Flow(date(2024, 1, 1), 50.0, "deposit")]
         nav = nav_series(pts, flows)
         assert nav[-1] == pytest.approx(1.0)
 
     def test_withdrawal_does_not_move_nav(self) -> None:
-        # Day 1: 100. Day 2: 100 − 20 withdrawal = 80, no trading. NAV = 1.0.
+        # Snapshot 1/1: 100. Withdrawal 20 settles during 1/1 UTC.
+        # Snapshot 1/2: 80 (post-withdrawal, no trading). NAV = 1.0.
         pts = [
             EquityPoint(date(2024, 1, 1), 100.0),
             EquityPoint(date(2024, 1, 2), 80.0),
         ]
-        flows = [Flow(date(2024, 1, 2), -20.0, "withdraw")]
+        flows = [Flow(date(2024, 1, 1), -20.0, "withdraw")]
         nav = nav_series(pts, flows)
         assert nav[-1] == pytest.approx(1.0)
 
     def test_trade_plus_deposit_separates_correctly(self) -> None:
-        # Day 1: 100. Day 2: trades to 110 (+10% real return), then deposit 50 → 160.
-        # NAV should reflect the 10% trading return, not the inflated 60%.
+        # Snapshot 1/1: 100. Trade +10% then deposit 50 during 1/1 UTC.
+        # Snapshot 1/2: 160. NAV should reflect 10% trading, not inflated 60%.
         pts = [
             EquityPoint(date(2024, 1, 1), 100.0),
             EquityPoint(date(2024, 1, 2), 160.0),
         ]
-        flows = [Flow(date(2024, 1, 2), 50.0, "deposit")]
+        flows = [Flow(date(2024, 1, 1), 50.0, "deposit")]
         nav = nav_series(pts, flows)
         assert nav[-1] == pytest.approx(1.10)
 
-    def test_flow_on_inception_date_is_ignored(self) -> None:
-        """A flow on points[0].date is starting capital, not a return-affecting flow."""
+    def test_flow_before_inception_is_ignored(self) -> None:
+        """A flow dated before points[0].date is already in starting equity."""
         pts = [
             EquityPoint(date(2024, 1, 1), 100.0),
             EquityPoint(date(2024, 1, 2), 110.0),
         ]
-        flows = [Flow(date(2024, 1, 1), 100.0, "initial deposit")]
+        flows = [Flow(date(2023, 12, 31), 100.0, "initial deposit")]
         nav = nav_series(pts, flows)
-        # Day 1→2 sees no flow in (1/1, 1/2], so raw return applies.
+        # Flow is outside every [prev.date, cur.date) interval → ignored.
         assert nav[-1] == pytest.approx(1.10)
+
+    def test_flow_sync_date_convention_end_to_end(self) -> None:
+        """A withdrawal recorded by flow_sync (date = settle UTC) must net out
+        of the snapshot it first lands in (the next-day snapshot).
+
+        Regression for the bug where a 1M KRW withdrawal on day D showed up
+        as a -10% trading return because nav_series searched (prev, cur]
+        instead of [prev, cur) and missed the flow dated D.
+        """
+        pts = [
+            EquityPoint(date(2025, 5, 27), 10_000_000.0),  # pre-withdraw snapshot
+            EquityPoint(date(2025, 5, 28),  9_000_000.0),  # post-withdraw snapshot
+        ]
+        # Upbit-style: settle UTC date = day the flow happened.
+        flows = [Flow(date(2025, 5, 27), -1_000_000.0, "withdraw")]
+        nav = nav_series(pts, flows)
+        assert nav[-1] == pytest.approx(1.0)  # TWR neutral, no fake loss
 
 
 class TestDailyReturnsTwr:
@@ -244,7 +262,7 @@ class TestDailyReturnsTwr:
             EquityPoint(date(2024, 1, 1), 100.0),
             EquityPoint(date(2024, 1, 2), 150.0),
         ]
-        flows = [Flow(date(2024, 1, 2), 50.0, "deposit")]
+        flows = [Flow(date(2024, 1, 1), 50.0, "deposit")]
         rets = daily_returns_twr(pts, flows)
         assert rets[0] == pytest.approx(0.0)
 
@@ -255,7 +273,7 @@ class TestDailySnapshotWithFlows:
             EquityPoint(date(2024, 1, 1), 100.0),
             EquityPoint(date(2024, 1, 2), 165.0),  # trade +10%, then +50 deposit
         ]
-        flows = [Flow(date(2024, 1, 2), 50.0, "deposit")]
+        flows = [Flow(date(2024, 1, 1), 50.0, "deposit")]
         snap = daily_snapshot(pts, flows)
         # (165 - 50) / 100 - 1 = 15%
         assert snap.today_return == pytest.approx(0.15)
@@ -266,8 +284,9 @@ class TestTrackRecordWithFlows:
         """The key TWR guarantee: a withdrawal-induced equity drop must NOT
         show up in Max DD. Otherwise capital flows poison the risk metric."""
         # 100 → 200 (real +100%) → 100 (withdraw 100, no trading) → 110 (real +10%)
+        # Withdrawal settled during day 1/2 UTC → first reflected in 1/3 snapshot.
         pts = _series(date(2024, 1, 1), [100.0, 200.0, 100.0, 110.0])
-        flows = [Flow(date(2024, 1, 3), -100.0, "withdraw 100")]
+        flows = [Flow(date(2024, 1, 2), -100.0, "withdraw 100")]
         tr = track_record(pts, flows)
         # NAV = [1.0, 2.0, 2.0 (withdrawal is neutral), 2.2]
         # No drawdown ever — running max stays at NAV.
@@ -277,8 +296,9 @@ class TestTrackRecordWithFlows:
     def test_drawdown_after_real_loss(self) -> None:
         """Real losses still show up in Max DD even when flows are present."""
         # 100 → 200 (+100%) → 150 (-25% real) → 200 (+33%) → 250 (deposit 50, no trade)
+        # Deposit settled during day 1/4 UTC → first reflected in 1/5 snapshot.
         pts = _series(date(2024, 1, 1), [100.0, 200.0, 150.0, 200.0, 250.0])
-        flows = [Flow(date(2024, 1, 5), 50.0, "deposit")]
+        flows = [Flow(date(2024, 1, 4), 50.0, "deposit")]
         tr = track_record(pts, flows)
         # NAV after step 3 = NAV[1] * (150/200) = 2.0 * 0.75 = 1.5 → DD = -25%
         assert tr.max_dd == pytest.approx(-0.25)

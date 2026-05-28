@@ -37,9 +37,12 @@ class EquityPoint:
 class Flow:
     """A capital flow: deposit (+) or withdrawal (−) in KRW.
 
-    Convention: `date` is the UTC date of the snapshot that first reflects
-    the flow in its equity total. The metrics module subtracts the flow
-    from that day's equity change to isolate trading P&L.
+    Convention: `date` is the UTC settlement date — when the flow actually
+    happened, as reported by Upbit's `done_at`. Snapshots are taken at
+    00:00 UTC, so a flow with date D is first reflected in the snapshot
+    dated D+1; `metrics.nav_series` aligns the two via a half-open
+    `[prev.date, cur.date)` interval so the flow nets out of the right
+    snapshot transition.
     """
 
     date: date_t
