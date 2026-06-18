@@ -1,8 +1,9 @@
 """Pull KRW deposits/withdrawals from Upbit into `data/flows.csv`.
 
 Runs once a day from the bot's daily report. Dedupes by Upbit's uuid so
-re-runs are a no-op once each flow is recorded. Only `ACCEPTED` KRW
-deposits/withdraws are recorded — pending/rejected ones are skipped.
+re-runs are a no-op once each flow is recorded. Only *settled* KRW flows are
+recorded — a finished deposit settles to `ACCEPTED`, a finished withdrawal to
+`DONE`; pending/rejected ones are skipped.
 
 Sign convention (matches what TWR expects):
 
@@ -24,6 +25,12 @@ from typing import Protocol
 from .equity import DEFAULT_FLOWS_PATH, Flow, merge_flows
 
 log = logging.getLogger("vbo")
+
+# Upbit's terminal "completed" state differs by flow type: a finished deposit
+# settles to ACCEPTED, a finished withdrawal to DONE. Comparing case-insensitively
+# also tolerates Upbit's older lowercase state values. Filtering both flow types
+# on ACCEPTED (the deposit-only value) silently dropped every completed withdrawal.
+_TERMINAL_STATE = {"deposit": "ACCEPTED", "withdraw": "DONE"}
 
 
 class _UpbitLike(Protocol):
@@ -67,13 +74,14 @@ def _flow_from_record(
     """Convert an Upbit deposit/withdraw record into a Flow.
 
     `sign` is +1 for deposits, -1 for withdraws. Returns None for non-KRW,
-    non-ACCEPTED, or malformed records.
+    not-yet-settled (see `_TERMINAL_STATE`), or malformed records.
     """
     if not isinstance(record, dict):
         return None
     if record.get("currency") != "KRW":
         return None
-    if record.get("state") != "ACCEPTED":
+    state = record.get("state")
+    if not isinstance(state, str) or state.upper() != _TERMINAL_STATE.get(kind):
         return None
 
     uuid = record.get("uuid")

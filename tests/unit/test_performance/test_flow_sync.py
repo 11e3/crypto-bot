@@ -22,12 +22,14 @@ def _accepted_deposit(uuid: str, amount: str, done_at: str, fee: str = "0") -> d
     }
 
 
-def _accepted_withdraw(uuid: str, amount: str, done_at: str, fee: str = "1000") -> dict:
+def _done_withdraw(uuid: str, amount: str, done_at: str, fee: str = "1000") -> dict:
+    # A settled KRW withdrawal reports state DONE (not ACCEPTED, which is the
+    # deposit-only terminal state).
     return {
         "type": "withdraw",
         "uuid": uuid,
         "currency": "KRW",
-        "state": "ACCEPTED",
+        "state": "DONE",
         "created_at": done_at,
         "done_at": done_at,
         "amount": amount,
@@ -73,7 +75,7 @@ class TestSyncFlows:
         p = temp_dir / "flows.csv"
         api = _api(
             withdraws=[
-                _accepted_withdraw("u-wd-1", "1000000", "2024-06-20T15:00:00+09:00", fee="1000")
+                _done_withdraw("u-wd-1", "1000000", "2024-06-20T15:00:00+09:00", fee="1000")
             ]
         )
         added = sync_flows([("Main", api)], path=p)
@@ -82,6 +84,28 @@ class TestSyncFlows:
         # amount + fee both leave the balance → −1,001,000
         assert f.flow == -1_001_000.0
         assert "withdraw" in f.note
+
+    def test_withdrawal_not_done_is_skipped(self, temp_dir: Path) -> None:
+        """Only DONE withdrawals settle; ACCEPTED is the deposit-only terminal
+        state, so an ACCEPTED-stated withdrawal must NOT be recorded.
+
+        Regression: the old filter required ACCEPTED for *both* flow types,
+        which silently dropped every completed (DONE) withdrawal from flows.csv
+        and biased reported returns downward.
+        """
+        p = temp_dir / "flows.csv"
+        accepted_wd = {
+            "type": "withdraw",
+            "uuid": "u-wd-accepted",
+            "currency": "KRW",
+            "state": "ACCEPTED",
+            "done_at": "2024-06-20T15:00:00+09:00",
+            "amount": "1000000",
+            "fee": "1000",
+        }
+        added = sync_flows([("Main", _api(withdraws=[accepted_wd]))], path=p)
+        assert added == 0
+        assert not p.exists()
 
     def test_utc_date_conversion_across_midnight(self, temp_dir: Path) -> None:
         """KST early morning → previous UTC date."""
