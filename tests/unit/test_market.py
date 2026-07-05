@@ -1,5 +1,6 @@
 """Tests for bot.market module."""
 
+import json
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
@@ -170,6 +171,38 @@ class TestDailySignals:
             + (sample_ohlcv["high"].iloc[-2] - sample_ohlcv["low"].iloc[-2]) * 0.5
         )
         assert signal.target_price == expected_target
+
+    def test_calculate_signal_fields_are_native_json_serializable_types(
+        self,
+        signals: DailySignals,
+        mock_upbit: MagicMock,
+        mock_config: MagicMock,
+        sample_ohlcv: pd.DataFrame,
+    ) -> None:
+        """Signal fields must be native Python types, not numpy scalars.
+
+        Pandas comparisons yield numpy.bool, which json.dumps rejects —
+        this crashed the buy path AFTER the order filled (signal_data
+        serialization in TradeLogger), sending a false "Buy failed" alert.
+        """
+        mock_upbit.get_ohlcv.return_value = sample_ohlcv
+
+        result = signals._calculate()
+
+        assert result is not None
+        for signal in result.values():
+            assert type(signal.can_buy) is bool
+            assert type(signal.should_sell) is bool
+            assert type(signal.target_price) is float
+            # The exact serialization the buy/sell paths perform
+            json.dumps(
+                {
+                    "can_buy": signal.can_buy,
+                    "signal_target_price": signal.target_price,
+                    "should_sell": signal.should_sell,
+                },
+                sort_keys=True,
+            )
 
     def test_get_triggers_recalculate_on_new_day(
         self,
