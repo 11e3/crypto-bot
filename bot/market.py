@@ -106,10 +106,12 @@ class DailySignals:
 
                 # V1.1: Entry = VBO + BTC, Exit = EMA5
                 coin_ema5_bull = prev_close > prev_ema_short
+                # Cast to native types: pandas comparisons yield numpy scalars,
+                # and numpy.bool is not JSON serializable (breaks TradeLogger).
                 signals[symbol] = Signal(
                     symbol=symbol,
-                    target_price=today_open + prev_range * cfg.noise_ratio,
-                    can_buy=btc_bull,  # V1.1: only BTC filter for entry
+                    target_price=float(today_open + prev_range * cfg.noise_ratio),
+                    can_buy=bool(btc_bull),  # V1.1: only BTC filter for entry
                     should_sell=not coin_ema5_bull,  # V1.1: EMA5 for exit
                 )
             except Exception as e:
