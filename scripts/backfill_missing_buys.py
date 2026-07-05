@@ -34,6 +34,7 @@ Usage:
 
 import argparse
 import csv
+import importlib.util
 import json
 import os
 import sys
@@ -41,9 +42,26 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from bot.logger import STRATEGY_NAME, Trade, TradeLogger  # noqa: E402
+def _load_logger_module():
+    """Load bot/logger.py directly, bypassing bot/__init__.py.
+
+    The package __init__ imports the whole bot (pyupbit, pandas, ...),
+    which is only installed inside the container. logger.py itself is
+    pure stdlib, so loading it standalone lets this script run on the
+    bare host where the trade CSVs actually live.
+    """
+    path = Path(__file__).resolve().parent.parent / "bot" / "logger.py"
+    spec = importlib.util.spec_from_file_location("_bot_logger", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_logger_mod = _load_logger_module()
+STRATEGY_NAME = _logger_mod.STRATEGY_NAME
+Trade = _logger_mod.Trade
+TradeLogger = _logger_mod.TradeLogger
 
 MATCH_WINDOW_SEC = 600.0
 UPBIT_KRW_FEE_RATE = 0.0005
