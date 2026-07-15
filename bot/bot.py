@@ -84,6 +84,7 @@ class VBOBot:
                 if trading_date != last_trading_date:
                     last_trading_date = trading_date
                     sell_checked_for_date = False
+                    time.sleep(1)  # wait for signals to recalc
 
                 try:
                     await asyncio.to_thread(account.reconcile_pending_buys)
@@ -287,7 +288,7 @@ class VBOBot:
 
         while self.running:
             now = datetime.now(KST)
-            is_report_time = now.time() >= dt_time(DAILY_REPORT_HOUR) and now.time() < dt_time(
+            is_report_time = now.time() > dt_time(DAILY_REPORT_HOUR) and now.time() < dt_time(
                 DAILY_REPORT_HOUR, 1
             )
 
@@ -295,7 +296,7 @@ class VBOBot:
                 sigs = await asyncio.to_thread(self.signals.all)
                 await asyncio.to_thread(self._daily_report, sigs)
                 reported_today = True
-            elif now.time() < dt_time(DAILY_REPORT_HOUR):
+            elif now.time() <= dt_time(DAILY_REPORT_HOUR):
                 # Reset before the report window each day
                 reported_today = False
 
