@@ -34,12 +34,14 @@ dev = [
     "pytest-cov>=4.1.0",
     "pytest-asyncio>=0.23.0",
     "pytest-mock>=3.12.0",
-    # Pinned to match .github/workflows/ci.yml — `ruff format` output shifts
-    # between minor releases, so a floating version fails CI on unchanged code.
+    # The checking toolchain is pinned exactly. `ruff format` output and mypy's
+    # stub resolution both shift between releases, so floating versions fail CI
+    # on unchanged code — and, worse, disagree with whatever a developer has
+    # installed locally. Bump these deliberately, as their own commit.
     "ruff==0.16.3",
-    "mypy>=1.13.0",
+    "mypy==2.3.0",
+    "pandas-stubs==3.0.5.260730",
     "pre-commit>=3.6.0",
-    "pandas-stubs>=2.0.0",
 ]
 twitter = [
     "matplotlib>=3.8",

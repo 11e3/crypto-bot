@@ -88,8 +88,8 @@ def daily_chart(
     ymin = min(0.0, min(curve))
 
     fig, ax = plt.subplots(figsize=(12.8, 7.2), dpi=125)
-    ax.plot(dates, curve, color=_EQUITY_COLOR, linewidth=1.8)
-    ax.fill_between(dates, curve, ymin, alpha=0.08, color=_EQUITY_COLOR)
+    ax.plot(dates, curve, color=_EQUITY_COLOR, linewidth=1.8)  # type: ignore[arg-type]  # stubs reject date sequences; matplotlib converts them
+    ax.fill_between(dates, curve, ymin, alpha=0.08, color=_EQUITY_COLOR)  # type: ignore[arg-type]  # stubs reject date sequences; matplotlib converts them
     ax.axhline(0, color="black", linewidth=0.5, alpha=0.4)
     ax.set_title(
         f"{label}   {tr.inception.isoformat()} → {tr.as_of.isoformat()}",
@@ -148,8 +148,8 @@ def tear_sheet(
     dates = [p.date for p in points]
     curve = _cumulative_return_pct(points, flows)
     ymin = min(0.0, min(curve))
-    ax_eq.plot(dates, curve, color=_EQUITY_COLOR, linewidth=1.8)
-    ax_eq.fill_between(dates, curve, ymin, alpha=0.08, color=_EQUITY_COLOR)
+    ax_eq.plot(dates, curve, color=_EQUITY_COLOR, linewidth=1.8)  # type: ignore[arg-type]  # stubs reject date sequences; matplotlib converts them
+    ax_eq.fill_between(dates, curve, ymin, alpha=0.08, color=_EQUITY_COLOR)  # type: ignore[arg-type]  # stubs reject date sequences; matplotlib converts them
     ax_eq.axhline(0, color="black", linewidth=0.5, alpha=0.4)
     ax_eq.set_title(
         f"{label}   {tr.inception.isoformat()} → {tr.as_of.isoformat()}",
@@ -161,8 +161,8 @@ def tear_sheet(
     _format_date_axis(ax_eq)
 
     dd_pct = [d * 100 for d in drawdown_series_twr(points, flows)]
-    ax_dd.fill_between(dates, dd_pct, 0, color=_DRAWDOWN_COLOR, alpha=0.45)
-    ax_dd.plot(dates, dd_pct, color=_DRAWDOWN_EDGE, linewidth=1.0)
+    ax_dd.fill_between(dates, dd_pct, 0, color=_DRAWDOWN_COLOR, alpha=0.45)  # type: ignore[arg-type]  # stubs reject date sequences; matplotlib converts them
+    ax_dd.plot(dates, dd_pct, color=_DRAWDOWN_EDGE, linewidth=1.0)  # type: ignore[arg-type]  # stubs reject date sequences; matplotlib converts them
     ax_dd.axhline(0, color="black", linewidth=0.6)
     ax_dd.set_ylabel("Drawdown (%)")
     ax_dd.grid(True, alpha=0.25)

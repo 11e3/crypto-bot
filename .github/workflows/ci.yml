@@ -52,10 +52,14 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install dependencies
+        # `[twitter]` matters: without matplotlib installed, mypy resolves the
+        # whole chart/tweet pipeline to Any and checks none of it — which is
+        # also why a full local install used to report errors CI never saw.
+        # mypy and pandas-stubs come pinned from the dev extra; installing them
+        # separately here would silently float them again.
         run: |
           pip install --upgrade pip
-          pip install mypy pandas-stubs
-          pip install -e ".[dev]"
+          pip install -e ".[dev,twitter]"
 
       - name: Run mypy
         run: mypy bot --ignore-missing-imports
