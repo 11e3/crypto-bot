@@ -30,14 +30,14 @@ def load_env(path: str = ".env") -> None:
             # Find closing quote, skipping escaped quotes
             i = 1
             while i < len(value):
-                if value[i] == '\\' and i + 1 < len(value):
+                if value[i] == "\\" and i + 1 < len(value):
                     i += 2  # skip escaped character
                 elif value[i] == quote:
                     break
                 else:
                     i += 1
             if i < len(value):
-                value = value[1:i].replace('\\' + quote, quote)
+                value = value[1:i].replace("\\" + quote, quote)
             else:
                 log.warning(f"Unclosed quote in .env for key '{key}', value may be truncated")
                 value = value[1:].split("#")[0].strip()
@@ -88,6 +88,7 @@ class Config:
     CHECK_INTERVAL_SEC: int = 1
     LATE_ENTRY_PCT: float = 1.0  # ±1% of target
     ORDER_DELAY_SEC: float = 0.2  # delay between orders
+    SLIPPAGE_WINDOW_DAYS: int = 30  # lookback for the daily report's slippage stats
     API_RETRY_COUNT: int = 3
     API_RETRY_DELAY: float = 1.0
 

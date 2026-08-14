@@ -58,8 +58,16 @@ def mock_upbit() -> Generator[MagicMock, None, None]:
 
 @pytest.fixture
 def sample_ohlcv() -> pd.DataFrame:
-    """Create sample OHLCV data for testing."""
-    dates = pd.date_range("2024-01-01", periods=30, freq="D")
+    """Create sample OHLCV data for testing.
+
+    Indexed like pyupbit indexes daily candles — naive KST timestamps at 09:00,
+    ending on the current trading date — so the freshness check in
+    `DailySignals._calculate` sees data as current as the real thing.
+    """
+    from bot.market import DailySignals
+
+    end = pd.Timestamp(DailySignals._trading_date()) + pd.Timedelta(hours=9)
+    dates = pd.date_range(end=end, periods=30, freq="D")
     data = {
         "open": [100 + i for i in range(30)],
         "high": [105 + i for i in range(30)],

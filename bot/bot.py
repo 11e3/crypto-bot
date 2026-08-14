@@ -12,15 +12,17 @@ from datetime import datetime, timedelta, timezone
 from datetime import time as dt_time
 from pathlib import Path
 
+from . import slippage
 from .account import Account
 from .config import get_config
 from .market import DailySignals, Signal, get_price
 from .performance.equity import append_snapshot
 from .performance.flow_sync import sync_flows
-from .utils import send_telegram, send_telegram_error
+from .utils import abatch_notifications, send_telegram, send_telegram_error
 
 log = logging.getLogger("vbo")
 DAILY_REPORT_HOUR = 9  # KST 09:00
+SIGNAL_WAIT_SEC = 300.0  # how long the daily report waits for signals to appear
 KST = timezone(timedelta(hours=9))
 HEARTBEAT_PATH = Path("logs/.heartbeat")
 PID_PATH = Path("logs/.pid")
@@ -42,6 +44,7 @@ class VBOBot:
         self.accounts: list[Account] = []
         self.signals = DailySignals()
         self.running = False
+        self._last_report_date: str | None = None
         self._load_accounts()
         signal.signal(signal.SIGINT, lambda *_: setattr(self, "running", False))
         signal.signal(signal.SIGTERM, lambda *_: setattr(self, "running", False))
@@ -84,85 +87,95 @@ class VBOBot:
                 if trading_date != last_trading_date:
                     last_trading_date = trading_date
                     sell_checked_for_date = False
-                    time.sleep(1)  # wait for signals to recalc
+                    # Let the new daily candle settle on Upbit's side before the
+                    # first recalc. `await` — a bare sleep here froze the event
+                    # loop (every account plus the report scheduler) for a second.
+                    await asyncio.sleep(1)
 
-                try:
-                    await asyncio.to_thread(account.reconcile_pending_buys)
-                except Exception as e:
-                    log.error(f"[{account.name}] Pending reconcile error: {e}")
-                    send_telegram_error(
-                        f"[{account.name}] Pending reconcile failed: {e}",
-                        key=f"{account.name}:pending-reconcile",
-                    )
-                sigs = await asyncio.to_thread(self.signals.all)
-                if not sigs:
-                    await asyncio.sleep(10)
-                    continue
+                # One Telegram per pass: the opening sell and the buy loop can each
+                # fill several symbols, and one message per order is a burst.
+                async with abatch_notifications():
+                    try:
+                        await asyncio.to_thread(account.reconcile_pending_buys)
+                    except Exception as e:
+                        log.error(f"[{account.name}] Pending reconcile error: {e}")
+                        send_telegram_error(
+                            f"[{account.name}] Pending reconcile failed: {e}",
+                            key=f"{account.name}:pending-reconcile",
+                        )
+                    sigs = await asyncio.to_thread(self.signals.all)
+                    if not sigs:
+                        await asyncio.sleep(10)
+                        continue
 
-                # Opening sell: runs ONCE per trading day (at 09:00 KST) when signals first arrive.
-                # Positions entered during the current session are never sold intra-day.
-                if not sell_checked_for_date:
-                    session_start = _session_start_kst()
+                    # Opening sell: runs ONCE per trading day (at 09:00 KST) when signals
+                    # first arrive. Positions entered during the current session are never
+                    # sold intra-day.
+                    if not sell_checked_for_date:
+                        session_start = _session_start_kst()
+                        for symbol in cfg.symbols:
+                            sig = sigs.get(symbol)
+                            pos = account.positions.get(symbol)
+                            if not (
+                                sig
+                                and pos
+                                and sig.should_sell
+                                and not account.has_pending_buy(symbol)
+                            ):
+                                continue
+                            # Skip if position was entered this session (e.g. after restart)
+                            entry_dt = datetime.fromisoformat(pos.entry_time)
+                            if entry_dt.tzinfo is None:
+                                entry_dt = entry_dt.replace(tzinfo=KST)
+                            if entry_dt >= session_start:
+                                continue
+                            await asyncio.to_thread(account.sell, symbol, sig)
+                        sell_checked_for_date = True
+
+                    # Collect buy candidates
+                    buys = []
                     for symbol in cfg.symbols:
                         sig = sigs.get(symbol)
-                        pos = account.positions.get(symbol)
-                        if not (
-                            sig and pos and sig.should_sell and not account.has_pending_buy(symbol)
+                        can_attempt_buy = account.can_attempt_buy(symbol)
+                        if (
+                            not sig
+                            or not sig.can_buy
+                            or account.positions.has(symbol)
+                            or not can_attempt_buy
                         ):
                             continue
-                        # Skip if position was entered this session (e.g. after restart)
-                        entry_dt = datetime.fromisoformat(pos.entry_time)
-                        if entry_dt.tzinfo is None:
-                            entry_dt = entry_dt.replace(tzinfo=KST)
-                        if entry_dt >= session_start:
-                            continue
-                        await asyncio.to_thread(account.sell, symbol, sig)
-                    sell_checked_for_date = True
+                        price = await asyncio.to_thread(get_price, symbol)
+                        if price and price >= sig.target_price:
+                            buys.append((symbol, sig.target_price))
 
-                # Collect buy candidates
-                buys = []
-                for symbol in cfg.symbols:
-                    sig = sigs.get(symbol)
-                    can_attempt_buy = account.can_attempt_buy(symbol)
-                    if (
-                        not sig
-                        or not sig.can_buy
-                        or account.positions.has(symbol)
-                        or not can_attempt_buy
-                    ):
-                        continue
-                    price = await asyncio.to_thread(get_price, symbol)
-                    if price and price >= sig.target_price:
-                        buys.append((symbol, sig.target_price))
-
-                # Execute buys with portfolio allocation
-                if buys:
-                    cash = await asyncio.to_thread(account.balance, "KRW")
-                    equity = cash
-                    for s in cfg.symbols:
-                        pos = account.positions.get(s)
-                        if not pos:
-                            continue
-                        qty = pos.quantity  # bot-tracked, not full wallet balance
-                        price = await asyncio.to_thread(get_price, s)
-                        if price is None:
-                            log.warning(
-                                f"[{account.name}] Price unavailable for {s} during equity calc, skipping buys"
-                            )
-                            buys.clear()
-                            break
-                        equity += qty * price
-                    alloc = equity / len(cfg.symbols) if buys else 0.0
-
-                    for symbol, target in buys:
-                        amount = min(alloc, cash * 0.99)
-                        if amount <= 0:
-                            continue
-                        await asyncio.to_thread(
-                            account.buy, symbol, target, amount, sigs.get(symbol)
-                        )
+                    # Execute buys with portfolio allocation
+                    if buys:
                         cash = await asyncio.to_thread(account.balance, "KRW")
-                        await asyncio.sleep(cfg.ORDER_DELAY_SEC)
+                        equity = cash
+                        for s in cfg.symbols:
+                            pos = account.positions.get(s)
+                            if not pos:
+                                continue
+                            qty = pos.quantity  # bot-tracked, not full wallet balance
+                            price = await asyncio.to_thread(get_price, s)
+                            if price is None:
+                                log.warning(
+                                    f"[{account.name}] Price unavailable for {s} during equity calc, skipping buys"
+                                )
+                                buys.clear()
+                                break
+                            equity += qty * price
+                        alloc = equity / len(cfg.symbols) if buys else 0.0
+
+                        for symbol, target in buys:
+                            amount = min(alloc, cash * 0.99)
+                            if amount <= 0:
+                                continue
+                            await asyncio.to_thread(
+                                account.buy, symbol, target, amount, sigs.get(symbol)
+                            )
+                            cash = await asyncio.to_thread(account.balance, "KRW")
+                            await asyncio.sleep(cfg.ORDER_DELAY_SEC)
 
                 await asyncio.sleep(cfg.CHECK_INTERVAL_SEC)
 
@@ -185,66 +198,102 @@ class VBOBot:
         return [a for a in self.accounts if a.name in names]
 
     def _daily_report(self, sigs: dict[str, Signal]) -> None:
-        """Send daily status report via Telegram."""
+        """Send daily status report via Telegram (one message)."""
         cfg = get_config()
 
-        lines = ["📊 <b>Daily Report</b>", ""]
+        # Quote each symbol once and reuse — the signal block and every account's
+        # position valuation used to re-fetch the same prices.
+        prices = {s: get_price(s) for s in cfg.symbols}
 
-        # Signals
-        lines.append("<b>Signals:</b>")
-        for symbol in cfg.symbols:
-            sig = sigs.get(symbol)
-            if sig:
-                price = get_price(symbol) or 0
-                lines.append(f"  {symbol}: target {sig.target_price:,.0f} / now {price:,.0f}")
-            else:
-                lines.append(f"  {symbol}: (no signal)")
+        lines = [
+            f"📊 <b>Daily Report</b> · {datetime.now(KST):%Y-%m-%d}",
+        ]
 
-        # Entry/exit conditions (derived from first symbol's signal for BTC filter)
+        # Entry gate is market-wide (BTC filter), so it belongs above the symbols
         any_sig = next((sigs[s] for s in cfg.symbols if s in sigs), None)
         if any_sig:
-            entry_flag = "✅" if any_sig.can_buy else "❌"
-            lines.append("")
-            lines.append("<b>Conditions:</b>")
-            lines.append(f"  Entry (BTC MA{cfg.btc_ma}): {entry_flag}")
-            for symbol in cfg.symbols:
-                sig = sigs.get(symbol)
-                if sig:
-                    exit_flag = "🔴 sell" if sig.should_sell else "🟢 hold"
-                    lines.append(f"  Exit {symbol} (EMA{cfg.ma_short}): {exit_flag}")
+            gate = "✅ open" if any_sig.can_buy else "❌ closed"
+            lines.append(f"<i>Entry gate (BTC MA{cfg.btc_ma}) {gate}</i>")
+        lines.append("")
+
+        # Per-symbol: exit state, current price, breakout target
+        missing_signals = []
+        for symbol in cfg.symbols:
+            sig = sigs.get(symbol)
+            if not sig:
+                missing_signals.append(symbol)
+                lines.append(f"<b>{symbol}</b> ⚠️ signal unavailable")
+                continue
+            state = "🔴 sell" if sig.should_sell else "🟢 hold"
+            lines.append(f"<b>{symbol}</b> {state}")
+            price = prices.get(symbol)
+            if price and sig.target_price:
+                gap = (price / sig.target_price - 1) * 100
+                lines.append(f"  now {price:,.0f} · tgt {sig.target_price:,.0f} ({gap:+.2f}%)")
+            else:
+                lines.append(f"  tgt {sig.target_price:,.0f} · price unavailable")
+        if missing_signals:
+            lines.append("  ↳ Upbit OHLCV fetch failed; bot retries every 30s")
+            log.error(f"Daily report sent without signals for: {missing_signals}")
         lines.append("")
 
         # Accounts
         totals: dict[str, float] = {}
+        account_blocks: list[str] = []
+        # Accounts whose equity could not be fully valued — their totals are
+        # understated, so they must not reach the track-record snapshot.
+        unvalued: set[str] = set()
         for account in self.accounts:
-            krw = account.balance("KRW")
+            krw = account.try_balance("KRW")
+            if krw is None:
+                unvalued.add(account.name)
+                krw = 0.0
             total = krw
 
-            lines.append(f"<b>[{account.name}]</b>")
-
-            positions = []
-            for symbol in cfg.symbols:
+            position_lines = []
+            # Tracked positions in symbols dropped from SYMBOLS still hold value;
+            # iterating cfg.symbols alone would silently omit them from equity.
+            for symbol in dict.fromkeys([*cfg.symbols, *account.positions.symbols]):
                 pos = account.positions.get(symbol)
-                if pos:
-                    price = get_price(symbol) or 0
-                    qty = account.balance(symbol)
-                    value = qty * price
-                    total += value
-                    pnl = (price / pos.entry_price - 1) * 100 if pos.entry_price else 0
-                    positions.append(f"  {symbol}: {qty:.4f} ({pnl:+.2f}%)")
+                if not pos:
+                    continue
+                qty = account.try_balance(symbol)
+                price = prices.get(symbol) if symbol in prices else get_price(symbol)
+                if qty is None or not price:
+                    # Valuing an open position at 0 would understate equity; the
+                    # snapshot below is skipped rather than recording a fiction.
+                    unvalued.add(account.name)
+                    position_lines.append(f"  {symbol} ⚠️ value unavailable")
+                    continue
+                value = qty * price
+                total += value
+                pnl = (price / pos.entry_price - 1) * 100 if pos.entry_price else 0
+                position_lines.append(f"  {symbol} {qty:.4f} · {value:,.0f} KRW ({pnl:+.2f}%)")
 
-            if positions:
-                lines.append("  Positions:")
-                lines.extend(positions)
+            block = [f"<b>{account.name}</b> · {total:,.0f} KRW"]
+            if position_lines:
+                block.extend(position_lines)
+                block.append(f"  cash {krw:,.0f} KRW")
             else:
-                lines.append("  Positions: None")
-
-            lines.append(f"  KRW: {krw:,.0f}")
-            lines.append(f"  Total: {total:,.0f}")
-            lines.append("")
+                block.append("  (all cash)")
+            account_blocks.extend(block)
             totals[account.name] = total
 
-        send_telegram("\n".join(lines))
+        lines.extend(account_blocks)
+        if len(self.accounts) > 1:
+            lines.append(f"<b>Total</b> · {sum(totals.values()):,.0f} KRW")
+        lines.append("")
+
+        # Realized execution cost across all accounts' logged fills
+        try:
+            stats = slippage.recent_stats(
+                [a.name for a in self.accounts], days=cfg.SLIPPAGE_WINDOW_DAYS
+            )
+            lines.extend(slippage.report_lines(stats, cfg.SLIPPAGE_WINDOW_DAYS))
+        except Exception as e:
+            log.warning(f"Slippage stats failed: {e}")
+
+        send_telegram("\n".join(lines).strip())
         log.info("Daily report sent")
 
         # Track-record automation: only the subset configured via
@@ -266,6 +315,18 @@ class VBOBot:
 
         # Record tracked-equity for the Twitter track-record automation.
         # Idempotent on same-day re-runs; bot restarts intra-day just overwrite.
+        # Skipped when a *tracked* account couldn't be fully valued: the row
+        # would understate equity, and it overwrites today's good one. An
+        # untracked account's gap is irrelevant — it isn't in the sum.
+        blocked = sorted(unvalued.intersection(a.name for a in tracked))
+        if blocked:
+            log.error(f"Equity snapshot skipped: incomplete valuation for {blocked}")
+            send_telegram_error(
+                f"Equity snapshot skipped — incomplete valuation for {', '.join(blocked)}",
+                key="snapshot:unvalued",
+            )
+            return
+
         try:
             tracked_total = sum(totals[a.name] for a in tracked)
             append_snapshot(tracked_total)
@@ -283,22 +344,28 @@ class VBOBot:
             await asyncio.sleep(30)
 
     async def _daily_report_scheduler(self) -> None:
-        """Schedule daily report at 9AM KST."""
-        reported_today = False
+        """Send one report per trading day, at/after 09:00 KST.
 
+        Keyed on the trading date rather than a "reported today" flag plus a
+        one-minute window: the window could be missed entirely (30s poll, blocking
+        report work), and a missed window meant no report at all that day.
+        """
         while self.running:
+            trading_date = DailySignals._trading_date()
             now = datetime.now(KST)
-            is_report_time = now.time() > dt_time(DAILY_REPORT_HOUR) and now.time() < dt_time(
-                DAILY_REPORT_HOUR, 1
-            )
 
-            if is_report_time and not reported_today:
-                sigs = await asyncio.to_thread(self.signals.all)
+            if now.time() >= dt_time(DAILY_REPORT_HOUR) and trading_date != self._last_report_date:
+                # Wait out a transient signal-fetch failure at the candle rollover
+                # rather than reporting "(no signal)" and giving up until tomorrow.
+                sigs = await asyncio.to_thread(
+                    self.signals.wait_for_all,
+                    SIGNAL_WAIT_SEC,
+                    should_continue=lambda: self.running,
+                )
+                if not self.running:
+                    break  # stopped mid-wait; don't start report I/O during shutdown
                 await asyncio.to_thread(self._daily_report, sigs)
-                reported_today = True
-            elif now.time() <= dt_time(DAILY_REPORT_HOUR):
-                # Reset before the report window each day
-                reported_today = False
+                self._last_report_date = trading_date
 
             await asyncio.sleep(30)
 
@@ -346,19 +413,26 @@ class VBOBot:
         )
         log.info("=" * 50)
 
-        send_telegram(
-            f"🤖 <b>VBO Bot Started</b>\n"
-            f"Symbols: {', '.join(cfg.symbols)}\n"
-            f"Accounts: {len(self.accounts)}"
-        )
+        # Banner + opening report go out as a single Telegram
+        async with abatch_notifications():
+            send_telegram(
+                f"🤖 <b>VBO Bot Started</b>\n"
+                f"<i>{', '.join(cfg.symbols)} · {len(self.accounts)} account(s) · "
+                f"entry BTC MA{cfg.btc_ma} / exit EMA{cfg.ma_short}</i>"
+            )
 
-        # Send daily report on startup so operators see current state immediately
-        try:
-            sigs = await asyncio.to_thread(self.signals.all)
-            if sigs:
-                await asyncio.to_thread(self._daily_report, sigs)
-        except Exception as e:
-            log.warning(f"Startup report failed: {e}")
+            # Report on startup so operators see current state immediately
+            try:
+                # Claimed from before the report runs: a start just under 09:00
+                # would otherwise finish after the rollover and mark TODAY as
+                # reported, suppressing the real 09:00 report for the whole day.
+                reported_for = DailySignals._trading_date()
+                sigs = await asyncio.to_thread(self.signals.all)
+                if sigs:
+                    await asyncio.to_thread(self._daily_report, sigs)
+                    self._last_report_date = reported_for
+            except Exception as e:
+                log.warning(f"Startup report failed: {e}")
 
         try:
             await asyncio.gather(

@@ -1,7 +1,9 @@
 """Tests for bot.market module."""
 
 import json
-from datetime import datetime
+import threading
+import time
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -363,3 +365,129 @@ class TestDailySignals:
             result = signals.get("BTC")
 
         assert result is None
+
+    def test_all_waits_for_in_flight_recalculation(self, signals: DailySignals) -> None:
+        """A caller arriving mid-recalc gets the fresh signals, not an empty dict.
+
+        This was the intermittent "(no signal)" daily report: the report thread
+        asked for signals in the second after the 09:00 rollover, while an
+        account loop was already fetching, and was told the set was empty.
+        """
+        fresh = {"BTC": Signal("BTC", 50000.0, can_buy=True, should_sell=False)}
+        started = threading.Event()
+        release = threading.Event()
+        results: dict[str, dict] = {}
+
+        def slow_calculate(_trading_date=None) -> dict:
+            started.set()
+            release.wait(5)
+            return fresh
+
+        with (
+            patch.object(DailySignals, "_trading_date", return_value="2024-01-15"),
+            patch.object(DailySignals, "_calculate", side_effect=slow_calculate) as mock_calc,
+        ):
+            winner = threading.Thread(target=lambda: results.__setitem__("winner", signals.all()))
+            winner.start()
+            assert started.wait(5), "recalc never started"
+
+            late = threading.Thread(target=lambda: results.__setitem__("late", signals.all()))
+            late.start()
+            time.sleep(0.05)  # let the latecomer reach the recalc lock
+            release.set()
+            winner.join(5)
+            late.join(5)
+
+        assert results["winner"] == fresh
+        assert results["late"] == fresh, "latecomer was served an empty signal set"
+        assert mock_calc.call_count == 1, "recalc should not be duplicated"
+
+    def test_wait_for_all_retries_until_signals_arrive(self, signals: DailySignals) -> None:
+        """Daily report path: keep polling through a transient fetch failure."""
+        fresh = {"BTC": Signal("BTC", 50000.0, can_buy=True, should_sell=False)}
+
+        with patch.object(DailySignals, "all", side_effect=[{}, {}, fresh]) as mock_all:
+            result = signals.wait_for_all(timeout=10, poll_sec=0)
+
+        assert result == fresh
+        assert mock_all.call_count == 3
+
+    def test_wait_for_all_gives_up_at_timeout(self, signals: DailySignals) -> None:
+        """Must not block the report forever when Upbit stays down."""
+        with patch.object(DailySignals, "all", return_value={}):
+            result = signals.wait_for_all(timeout=0, poll_sec=0)
+
+        assert result == {}
+
+    def test_refresh_gives_up_when_another_recalc_hangs(self, signals: DailySignals) -> None:
+        """pyupbit has no HTTP timeout — an unbounded wait would pile up every loop."""
+        signals._recalc_lock.acquire()  # stand in for a wedged winner
+        try:
+            with (
+                patch.object(DailySignals, "_trading_date", return_value="2024-01-15"),
+                patch.object(DailySignals, "RECALC_WAIT_SEC", 0.05),
+                patch.object(DailySignals, "_calculate") as mock_calc,
+            ):
+                assert signals.all() == {}  # fail-closed, as before the lock existed
+            mock_calc.assert_not_called()
+        finally:
+            signals._recalc_lock.release()
+
+    def test_recalc_stamps_the_date_read_after_the_lock(self, signals: DailySignals) -> None:
+        """Crossing 09:00 while blocked must stamp the new date, not the one read before."""
+        fresh = {"BTC": Signal("BTC", 1.0, can_buy=True, should_sell=False)}
+
+        with (
+            patch.object(
+                DailySignals,
+                "_trading_date",
+                side_effect=["2024-01-14", "2024-01-14", "2024-01-15"],
+            ),
+            patch.object(DailySignals, "_calculate", return_value=fresh),
+        ):
+            signals.all()
+
+        assert signals._date == "2024-01-15"
+
+    def test_calculate_waits_for_the_new_daily_candle(
+        self,
+        signals: DailySignals,
+        mock_upbit: MagicMock,
+        mock_config: MagicMock,
+        sample_ohlcv: pd.DataFrame,
+    ) -> None:
+        """At 09:00 Upbit may not have opened the new candle — yesterday's open is not today's."""
+        stale = sample_ohlcv.copy()
+        stale.index = stale.index - pd.Timedelta(days=1)
+        mock_upbit.get_ohlcv.return_value = stale
+
+        with patch.object(DailySignals, "_session_start", return_value=datetime.now(KST)):
+            assert signals._calculate() is None  # retry rather than cache a wrong target
+
+    def test_calculate_proceeds_once_the_grace_period_passes(
+        self,
+        signals: DailySignals,
+        mock_upbit: MagicMock,
+        mock_config: MagicMock,
+        sample_ohlcv: pd.DataFrame,
+    ) -> None:
+        """Never halt trading for good on a freshness assumption that may be wrong."""
+        stale = sample_ohlcv.copy()
+        stale.index = stale.index - pd.Timedelta(days=1)
+        mock_upbit.get_ohlcv.return_value = stale
+        long_ago = datetime.now(KST) - timedelta(seconds=DailySignals.STALE_CANDLE_GRACE_SEC + 60)
+
+        with patch.object(DailySignals, "_session_start", return_value=long_ago):
+            assert signals._calculate() is not None
+
+    def test_wait_for_all_aborts_on_shutdown(self, signals: DailySignals) -> None:
+        """A multi-minute wait must not outlive a stop request (Docker kills the container)."""
+        with (
+            patch.object(DailySignals, "all", return_value={}) as mock_all,
+            patch("bot.market.time.sleep") as mock_sleep,
+        ):
+            result = signals.wait_for_all(timeout=300, poll_sec=5, should_continue=lambda: False)
+
+        assert result == {}
+        assert mock_all.call_count == 1
+        mock_sleep.assert_not_called()

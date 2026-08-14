@@ -39,7 +39,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -67,6 +67,15 @@ MATCH_WINDOW_SEC = 600.0
 UPBIT_KRW_FEE_RATE = 0.0005
 
 OLD_HEADER_PREFIX = ["timestamp", "date", "action", "symbol"]
+# Columns this script actually reads from a rich-schema row. Matching on these
+# rather than on the exact header keeps the script working across schema
+# revisions (the rich schema gains columns over time, e.g. slippage).
+RICH_SCHEMA_KEYS = frozenset({"timestamp", "side", "symbol", "qty", "signal_data"})
+
+
+def _is_rich_schema(header: list[str]) -> bool:
+    """True for the rich trade schema in any of its versions."""
+    return RICH_SCHEMA_KEYS.issubset(header)
 
 
 @dataclass(frozen=True)
@@ -107,7 +116,7 @@ def collect_from_sells(account: str, account_dir: Path) -> list[MissingBuy]:
     found: list[MissingBuy] = []
     for path in _iter_trade_files(account_dir):
         header, rows = _read_rows(path)
-        if header != TradeLogger.FIELDS:
+        if not _is_rich_schema(header):
             continue
         for row in rows:
             if row.get("side") != "SELL":
@@ -170,14 +179,38 @@ def collect_from_positions(account: str, account_dir: Path) -> list[MissingBuy]:
     return found
 
 
-def _existing_buy_matches(path: Path, candidate: MissingBuy) -> bool:
-    """True when the file already holds a BUY for this entry (either schema)."""
+def _search_paths(path: Path, entry_time: datetime) -> list[Path]:
+    """Every CSV that could hold this entry's BUY row.
+
+    Two ways the row escapes the obvious file:
+    * a schema change rotates the day's CSV to `<name>.vN.csv`, moving rows a
+      previous run appended out of the current file;
+    * `MATCH_WINDOW_SEC` spans UTC midnight, so an entry logged at 23:57Z can
+      have its real row in the *next* day's file.
+    """
+    utc_day = entry_time.astimezone(timezone.utc)
+    dates = {(utc_day + timedelta(days=offset)).strftime("%Y-%m-%d") for offset in (-1, 0, 1)}
+    found: list[Path] = []
+    for date in sorted(dates):
+        stem = f"trades_{date}"
+        found.append(path.parent / f"{stem}.csv")
+        found.extend(sorted(path.parent.glob(f"{stem}.v*.csv")))
+    return found
+
+
+def _already_backfilled(path: Path, candidate: MissingBuy) -> bool:
+    """True when this entry is already logged in any file that could hold it."""
+    return any(_file_has_buy(p, candidate) for p in _search_paths(path, candidate.entry_time))
+
+
+def _file_has_buy(path: Path, candidate: MissingBuy) -> bool:
+    """True when this one file already holds a BUY for this entry (either schema)."""
     if not path.exists():
         return False
     header, rows = _read_rows(path)
     if header[: len(OLD_HEADER_PREFIX)] == OLD_HEADER_PREFIX:
         side_key, symbol_key, symbol_val = "action", "symbol", candidate.symbol
-    elif header == TradeLogger.FIELDS:
+    elif _is_rich_schema(header):
         side_key, symbol_key, symbol_val = "side", "symbol", f"KRW-{candidate.symbol}"
     else:
         return False
@@ -267,7 +300,7 @@ def main() -> int:
         logger = TradeLogger(account)
         for cand in candidates:
             target = logger._get_path(cand.entry_time.astimezone(timezone.utc).strftime("%Y-%m-%d"))
-            if _existing_buy_matches(target, cand):
+            if _already_backfilled(target, cand):
                 continue
             print(
                 f"[{account}] missing BUY {cand.symbol}: {cand.qty:.8f} @ {cand.price:,.0f} "

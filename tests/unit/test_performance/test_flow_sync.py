@@ -74,9 +74,7 @@ class TestSyncFlows:
     def test_withdrawal_records_gross_outflow(self, temp_dir: Path) -> None:
         p = temp_dir / "flows.csv"
         api = _api(
-            withdraws=[
-                _done_withdraw("u-wd-1", "1000000", "2024-06-20T15:00:00+09:00", fee="1000")
-            ]
+            withdraws=[_done_withdraw("u-wd-1", "1000000", "2024-06-20T15:00:00+09:00", fee="1000")]
         )
         added = sync_flows([("Main", api)], path=p)
         assert added == 1

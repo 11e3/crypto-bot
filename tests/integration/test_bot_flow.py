@@ -38,8 +38,9 @@ class TestTradingFlow:
 
     @pytest.fixture
     def sample_ohlcv(self) -> pd.DataFrame:
-        """Create sample OHLCV data."""
-        dates = pd.date_range("2024-01-01", periods=30, freq="D")
+        """Create sample OHLCV data, indexed like pyupbit's daily candles."""
+        end = pd.Timestamp(DailySignals._trading_date()) + pd.Timedelta(hours=9)
+        dates = pd.date_range(end=end, periods=30, freq="D")
         return pd.DataFrame(
             {
                 "open": [100 + i for i in range(30)],

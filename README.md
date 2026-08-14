@@ -87,8 +87,11 @@ Per-account loop (1 s default interval):
 Background tasks:
 
 - **Heartbeat** every 30 s → `logs/.heartbeat` (Docker healthcheck reads it)
-- **Daily report scheduler** sends a Telegram report at 09:00–09:01 KST and
-  triggers the equity snapshot + Upbit flow sync used by the Twitter pipeline.
+- **Daily report scheduler** sends one Telegram report per trading day, at or
+  after 09:00 KST (keyed on the trading date, so a delayed tick still reports),
+  and triggers the equity snapshot + Upbit flow sync used by the Twitter
+  pipeline. It waits up to `SIGNAL_WAIT_SEC` for signals rather than reporting
+  an empty signal set.
 
 Shutdown: `SIGINT` / `SIGTERM` flips `running=False`, the loop drains, the PID
 file is removed, and a "Bot Stopped" Telegram is sent.
@@ -116,6 +119,14 @@ Code-only update:
 git pull
 docker compose restart
 ```
+
+### 3) Automatic deploy on push
+
+[.github/workflows/deploy.yml](.github/workflows/deploy.yml) SSHes into the bot
+host after CI passes on `main` and runs `git pull` + `systemctl restart bot`,
+then waits for a fresh `logs/.heartbeat` as proof the bot came back — rolling
+back to the previous commit if it didn't. Server prerequisites and the four
+repo secrets it needs are documented at the top of that file.
 
 The compose file mounts `./logs`, `./data`, `./bot`, and `./bot.py`. Logs and
 data survive container rebuilds; code mounts are read-only.
@@ -210,13 +221,20 @@ verifiable against Upbit's order history via `order_id`:
 timestamp, date, order_id, strategy_name, strategy_version,
 symbol, side, order_type, price, qty, amount, fee, fee_currency,
 signal_data, account_balance_krw, position_after,
-profit_pct, profit_krw, is_live, notes
+profit_pct, profit_krw,
+reference_price, slippage_pct, slippage_krw, is_live, notes
 ```
 
 - `strategy_version` = short git SHA captured at process start (resolves to
   `"unknown"` when running off-repo, e.g. inside a built image).
 - `signal_data` and `position_after` are JSON strings.
 - `profit_pct` / `profit_krw` are blank on BUY rows.
+- `reference_price` is the quote the order was sent against; `slippage_pct` /
+  `slippage_krw` are positive when the fill was **adverse** on either side
+  (bought above the quote, or sold below it). All three are blank unless the
+  fill price is the exchange's own execution average and the quote succeeded —
+  a price inferred from a balance delta is good enough for the cost basis but
+  is not a measurement, so it is never booked as one.
 - `notes` distinguishes special cases: `"pending-buy recovered"`,
   `"manual liquidation"` (from `liquidate.py`), and free-form comments.
 - If the file exists with an outdated header on startup, it's rotated to
@@ -231,6 +249,18 @@ profit_pct, profit_krw, is_live, notes
 - **Exponential backoff** on transient API failures.
 - **Fail-closed signals**: across a 09:00 KST trading-day rollover, the bot
   refuses to trade on stale signals and retries recalculation every 30 s.
+  Recalculation is serialized: threads that ask while one is in flight block
+  and receive its result, instead of seeing an empty set. That wait is capped
+  (`RECALC_WAIT_SEC`) because pyupbit issues its HTTP requests without a
+  timeout — a hung request must not wedge every account loop.
+- **Candle freshness check**: at 09:00:00 Upbit may not have opened the new
+  daily candle yet, and the previous row's `open` would become the whole day's
+  breakout target — cached, so with no second chance. Signals are recomputed
+  until the last candle is dated for the current trading day, and past
+  `STALE_CANDLE_GRACE_SEC` the bot proceeds anyway rather than halt for good.
+- **Slippage tracking**: every fill is measured against the quote the order was
+  sent on, logged to the trade CSV, summarized in the daily report over
+  `SLIPPAGE_WINDOW_DAYS`, and alerted on past `Account.SLIPPAGE_ALERT_PCT`.
 - **Pending buy recovery**: if a buy is filled but the exchange returns no
   fill detail in time, the order is persisted as pending. The next loop tick
   reconciles via `get_order` and/or pre/post-balance diff and materializes the
@@ -247,6 +277,11 @@ profit_pct, profit_krw, is_live, notes
 - **Graceful shutdown** on `SIGINT` / `SIGTERM`.
 - **Telegram error throttle**: same-keyed errors collapse within a 300 s
   cooldown so a flapping condition doesn't spam.
+- **Batched notifications**: `batch_notifications()` collapses everything sent
+  inside a block into one Telegram — one message per trading pass (however many
+  symbols filled) and one for startup (banner + opening report). It rides a
+  ContextVar, so it spans `asyncio.to_thread` workers while keeping each
+  account's batch separate, and splits only if it would exceed 4096 chars.
 
 ## Testing / Quality
 
@@ -387,8 +422,9 @@ crypto-bot/
 │   ├── config.py                   # env loader, Config, rate limiters, JSON logger
 │   ├── logger.py                   # rich Trade dataclass + CSV writer w/ rotation
 │   ├── market.py                   # price fetch + DailySignals (VBO calc)
+│   ├── slippage.py                 # fill-vs-quote measurement + CSV aggregation
 │   ├── tracker.py                  # PositionTracker — bot-managed positions only
-│   ├── utils.py                    # Telegram send + keyed error throttle
+│   ├── utils.py                    # Telegram send, batching, error throttle
 │   └── performance/                # Twitter track-record pipeline
 │       ├── equity.py               # CSV history + flows loader/writer (atomic)
 │       ├── flow_sync.py            # Upbit deposits/withdraws → flows.csv

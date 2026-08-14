@@ -1,0 +1,105 @@
+name: Deploy
+
+# Deploys main to the bot host after CI passes. Never runs on a red build:
+# `workflow_run` fires when CI finishes, and the job checks its conclusion.
+#
+# ---------------------------------------------------------------------------
+# One-time server setup
+# ---------------------------------------------------------------------------
+# 1. Deploy key (lets the server pull without a password):
+#      ssh-keygen -t ed25519 -f ~/.ssh/crypto_bot_deploy -N ""
+#      # add ~/.ssh/crypto_bot_deploy.pub as a read-only Deploy key on this repo
+#      cd /opt/crypto-bot && git remote set-url origin git@github.com:11e3/crypto-bot.git
+#
+# 2. A key for GitHub to log in with (separate from the one above):
+#      ssh-keygen -t ed25519 -f ~/.ssh/gh_actions -N "" -C "github-actions"
+#      cat ~/.ssh/gh_actions.pub >> ~/.ssh/authorized_keys
+#
+# 3. Let the deploy user restart the bot without a password prompt — the
+#    sudoers line is restricted to exactly this one command:
+#      sudo visudo -f /etc/sudoers.d/crypto-bot
+#    then write ONE line, substituting your own login name and the path from
+#    `command -v systemctl` (e.g. for user "utioed"):
+#      utioed ALL=(root) NOPASSWD: /usr/bin/systemctl restart bot
+#    The command string must match how the deploy script invokes it, argument
+#    for argument: a sudoers rule ending in `restart bot` does not cover
+#    `restart bot.service`, and the mismatch shows up as a password prompt that
+#    hangs the deploy until it times out. Verify with:
+#      sudo -l | grep systemctl     # should list the NOPASSWD entry
+#      sudo -n systemctl restart bot   # -n fails instead of prompting
+#
+# 4. Repo secrets (Settings → Secrets and variables → Actions):
+#      DEPLOY_HOST      server address
+#      DEPLOY_USER      ssh user
+#      DEPLOY_SSH_KEY   contents of ~/.ssh/gh_actions  (the PRIVATE key)
+#      DEPLOY_PORT      ssh port (optional, defaults to 22)
+#
+# Security note: this gives anyone who can push to main — or compromise this
+# repo's secrets — the ability to run code on the trading host. Restrict the
+# ssh user, keep the sudoers rule to the single restart command, and prefer a
+# firewall that only accepts SSH from GitHub's published IP ranges.
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch: # manual re-deploy from the Actions tab
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false # never interrupt a restart mid-flight
+
+jobs:
+  deploy:
+    name: Deploy to bot host
+    runs-on: ubuntu-latest
+    # workflow_dispatch has no upstream run to inspect, so allow it through
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    environment: production # add required reviewers here for a manual gate
+
+    steps:
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          port: ${{ secrets.DEPLOY_PORT || 22 }}
+          command_timeout: 5m
+          script_stop: true # abort on the first failing command
+          script: |
+            set -euo pipefail
+            cd /opt/crypto-bot
+
+            previous=$(git rev-parse HEAD)
+            echo "current: $previous"
+
+            git fetch origin main
+            # --ff-only: refuse to deploy if the host has diverging local commits
+            git merge --ff-only origin/main
+            echo "deployed: $(git rev-parse HEAD)"
+
+            if [ "$previous" = "$(git rev-parse HEAD)" ]; then
+              echo "already up to date; restarting anyway to pick up any env change"
+            fi
+
+            sudo systemctl restart bot
+
+            # The bot writes logs/.heartbeat every 30s once its loop is running,
+            # so a fresh heartbeat is proof it actually came back up.
+            for _ in $(seq 1 12); do
+              sleep 5
+              if systemctl is-active --quiet bot &&
+                 [ -n "$(find logs/.heartbeat -newermt '-40 seconds' 2>/dev/null)" ]; then
+                echo "bot is up and beating"
+                exit 0
+              fi
+            done
+
+            echo "bot did not come back up — rolling back to $previous" >&2
+            git reset --hard "$previous"
+            sudo systemctl restart bot
+            exit 1

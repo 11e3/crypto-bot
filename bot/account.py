@@ -4,9 +4,11 @@ import json
 import logging
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import pyupbit
 
+from . import slippage
 from .config import get_config, order_limiter
 from .logger import Trade, TradeLogger
 from .market import Signal, get_price
@@ -16,6 +18,19 @@ from .utils import send_telegram, send_telegram_error
 log = logging.getLogger("vbo")
 
 
+class Fill(NamedTuple):
+    """Outcome of an order lookup.
+
+    `measured` separates a real execution price from a stand-in quote — only the
+    former may be used to compute slippage. See `Account._get_fill`.
+    """
+
+    price: float
+    qty: float
+    fee: float
+    measured: bool = False
+
+
 class Account:
     """Upbit trading account."""
 
@@ -23,6 +38,7 @@ class Account:
     BUY_RETRY_COOLDOWN_SEC = 300.0
     PENDING_BUY_TIMEOUT_SEC = 1800.0
     DUST_THRESHOLD_KRW = 1000.0  # residual below this is treated as dust after sell
+    SLIPPAGE_ALERT_PCT = 0.5  # adverse fill beyond this gets a Telegram warning
 
     def __init__(self, name: str, access_key: str, secret_key: str):
         self.name = name
@@ -127,12 +143,15 @@ class Account:
                 continue
             if not isinstance(fallback_price, (int, float)):
                 continue
-            fill_price, fill_qty, fill_fee = self._get_fill(uuid, float(fallback_price))
+            fill = self._get_fill(uuid, float(fallback_price))
+            fill_price, fill_qty, fill_fee = fill.price, fill.qty, fill.fee
+            measured = fill.measured
             if fill_qty <= 0:
                 post_qty = self._get_balance_value(symbol, log_error=False)
                 if isinstance(pre_qty, (int, float)) and post_qty is not None:
                     fill_qty = max(0.0, post_qty - float(pre_qty))
                     fill_price = float(amount) / fill_qty if fill_qty else float(fallback_price)
+                    measured = False
             if fill_qty <= 0:
                 pending_age = (
                     now - float(created_at) if isinstance(created_at, (int, float)) else 0.0
@@ -155,6 +174,13 @@ class Account:
             self._clear_buy_block(symbol)
             post_balance = self._get_balance_value("KRW", log_error=False) or 0.0
             pos_after = self.positions.get(symbol)
+            # The stored fallback_price is the quote taken when the order went
+            # out, so it is still the right slippage reference on recovery.
+            slip = (
+                self._measure_slippage("BUY", symbol, float(fallback_price), fill_price, fill_qty)
+                if measured
+                else None
+            )
             self._logger.log(
                 Trade.buy(
                     order_id=uuid,
@@ -175,11 +201,14 @@ class Account:
                         if pos_after
                         else {}
                     ),
+                    slippage=slip,
                     notes="pending-buy recovered",
                 )
             )
             send_telegram(
-                f"🟢 <b>BUY RECOVERED</b> [{self.name}] {symbol}\n{fill_qty:.8f} @ {fill_price:,.0f} KRW"
+                f"🟢 <b>BUY RECOVERED</b> · {self.name} · {symbol}\n"
+                f"{fill_qty:.8f} @ {fill_price:,.0f} → {fill_price * fill_qty:,.0f} KRW"
+                f"{slippage.format_telegram(slip)}"
             )
             log.info(f"[{self.name}] BUY recovered {symbol}: {fill_qty:.8f} @ {fill_price:,.0f}")
             self._save_runtime_state()
@@ -211,9 +240,17 @@ class Account:
             return False
 
     def balance(self, currency: str = "KRW") -> float:
-        """Get balance."""
-        bal = self._get_balance_value(currency)
+        """Get balance, treating an API failure as zero."""
+        bal = self.try_balance(currency)
         return bal if bal is not None else 0.0
+
+    def try_balance(self, currency: str = "KRW") -> float | None:
+        """Balance, or None when the API call failed — as opposed to a real zero.
+
+        Equity math needs the distinction: a swallowed failure reads as an empty
+        account and would be recorded as a near-zero net worth.
+        """
+        return self._get_balance_value(currency)
 
     def _get_balance_value(self, currency: str, *, log_error: bool = True) -> float | None:
         """Get balance value. Returns None on API failure."""
@@ -226,11 +263,17 @@ class Account:
                 log.error(f"[{self.name}] Balance error ({currency}): {e}")
             return None
 
-    def _get_fill(self, uuid: str, fallback: float) -> tuple[float, float, float]:
+    def _get_fill(self, uuid: str, fallback: float) -> Fill:
         """Get fill price, quantity, and paid fee from a terminal order.
 
-        Returns (fallback, 0, 0) for non-terminal orders or on error.
+        Returns a fill with `qty=0` for non-terminal orders or on error.
         Fee is in KRW for KRW-market orders (Upbit's `paid_fee` field).
+
+        `measured` is True only when the price is the exchange's own execution
+        average (`trades[].funds / trades[].volume`). Everywhere else `price` is
+        the caller's pre-order quote standing in for an unknown fill price —
+        good enough to book a position, but not a real measurement, so slippage
+        must not be computed from it.
         """
         try:
             order_limiter.wait()
@@ -241,14 +284,44 @@ class Account:
                 if trades:
                     krw = sum(float(t.get("funds", 0) or 0) for t in trades if isinstance(t, dict))
                     qty = sum(float(t.get("volume", 0) or 0) for t in trades if isinstance(t, dict))
-                    return (krw / qty if qty else fallback), qty, paid_fee
+                    if qty:
+                        return Fill(krw / qty, qty, paid_fee, measured=True)
+                    return Fill(fallback, qty, paid_fee)
+                # No trade list. Upbit's `price` is NOT a unit price here — on a
+                # market buy (ord_type="price") it is the KRW amount ordered, and
+                # on a market sell it is null. Take the quantity, keep the quote.
                 executed = float(info.get("executed_volume", 0) or 0)
-                return float(info.get("price", fallback)), executed, paid_fee
+                return Fill(fallback, executed, paid_fee)
             # Order not yet terminal — do not trust partial executed_volume
-            return fallback, 0.0, 0.0
+            return Fill(fallback, 0.0, 0.0)
         except Exception as e:
             log.warning(f"[{self.name}] _get_fill failed for {uuid}: {e}")
-            return fallback, 0.0, 0.0
+            return Fill(fallback, 0.0, 0.0)
+
+    def _measure_slippage(
+        self, side: str, symbol: str, reference: float, fill_price: float, qty: float
+    ) -> slippage.Slippage | None:
+        """Measure a fill against the price it was ordered on, alerting on bad ones.
+
+        Callers must only reach here with a real execution price (`Fill.measured`)
+        and a real quote as `reference`. Anything else would book a fabricated
+        number into the CSV and skew the 30-day stats.
+        """
+        slip = slippage.measure(side, reference, fill_price, qty)
+        if slip is None:
+            return None
+
+        log.info(
+            f"[{self.name}] {side} {symbol} slippage {slip.pct:+.3f}% "
+            f"(ref {reference:,.0f} → fill {fill_price:,.0f}, {slip.krw:+,.0f} KRW)"
+        )
+        if slip.pct > self.SLIPPAGE_ALERT_PCT:
+            send_telegram_error(
+                f"[{self.name}] High slippage on {side} {symbol}: {slip.pct:+.3f}% "
+                f"(ref {reference:,.0f} → fill {fill_price:,.0f})",
+                key=f"{self.name}:slippage:{side}:{symbol}",
+            )
+        return slip
 
     def buy(
         self,
@@ -295,18 +368,23 @@ class Account:
                 return False
 
             time.sleep(0.5)
-            fill_price, fill_qty, fill_fee = self._get_fill(order_uuid, price)
+            fill = self._get_fill(order_uuid, price)
             for _ in range(2):
-                if fill_qty > 0:
+                if fill.qty > 0:
                     break
                 time.sleep(0.5)
-                fill_price, fill_qty, fill_fee = self._get_fill(order_uuid, price)
+                fill = self._get_fill(order_uuid, price)
+            fill_price, fill_qty, fill_fee = fill.price, fill.qty, fill.fee
+            measured = fill.measured
             if fill_qty <= 0:
                 post_qty = self._get_balance_value(symbol, log_error=False)
                 if pre_qty is not None and post_qty is not None:
                     delta_qty = max(0.0, post_qty - pre_qty)
                     fill_qty = delta_qty
+                    # Derived from the KRW spent, so fee-inclusive — fine for the
+                    # position's cost basis, too coarse to call it a measurement.
                     fill_price = amount / fill_qty if fill_qty else price
+                    measured = False
 
             if fill_qty <= 0:
                 self._pending_buys[symbol] = {
@@ -330,6 +408,11 @@ class Account:
             self._clear_buy_block(symbol)
             post_balance = self._get_balance_value("KRW", log_error=False) or 0.0
             pos_after = self.positions.get(symbol)
+            slip = (
+                self._measure_slippage("BUY", symbol, price, fill_price, fill_qty)
+                if measured
+                else None
+            )
             signal_data: dict[str, object] = {
                 "target_price": target,
                 "current_price": price,
@@ -359,12 +442,15 @@ class Account:
                         if pos_after
                         else {}
                     ),
+                    slippage=slip,
                 )
             )
 
             log.info(f"[{self.name}] BUY {symbol}: {fill_qty:.8f} @ {fill_price:,.0f}")
             send_telegram(
-                f"🟢 <b>BUY</b> [{self.name}] {symbol}\n{fill_qty:.8f} @ {fill_price:,.0f} KRW"
+                f"🟢 <b>BUY</b> · {self.name} · {symbol}\n"
+                f"{fill_qty:.8f} @ {fill_price:,.0f} → {fill_price * fill_qty:,.0f} KRW"
+                f"{slippage.format_telegram(slip)}"
             )
             return True
 
@@ -417,7 +503,10 @@ class Account:
         self._zero_balance_counts.pop(symbol, None)
 
         # Dust guard: balance too small to sell (exchange rounding residual)
-        price_now = get_price(symbol) or pos.entry_price
+        # `quote` is None when the price fetch failed; entry_price then stands in
+        # for valuation only — it is not a quote, so it cannot anchor slippage.
+        quote = get_price(symbol)
+        price_now = quote or pos.entry_price
         if balance_qty * price_now < self.DUST_THRESHOLD_KRW:
             log.warning(
                 f"[{self.name}] {symbol} balance is dust ({balance_qty:.8f} ≈ {balance_qty * price_now:.0f} KRW), removing position"
@@ -450,19 +539,24 @@ class Account:
                 return False
 
             time.sleep(0.5)
-            fill_price, fill_qty, fill_fee = self._get_fill(order_uuid, price)
-            filled_qty = min(qty, fill_qty) if fill_qty > 0 else 0.0
+            fill = self._get_fill(order_uuid, price)
+            filled_qty = min(qty, fill.qty) if fill.qty > 0 else 0.0
             # Retry loop (matching buy path) — exchange may need time to settle
             for _ in range(2):
                 if filled_qty > 0:
                     break
                 time.sleep(0.5)
-                fill_price, fill_qty, fill_fee = self._get_fill(order_uuid, price)
-                filled_qty = min(qty, fill_qty) if fill_qty > 0 else 0.0
+                fill = self._get_fill(order_uuid, price)
+                filled_qty = min(qty, fill.qty) if fill.qty > 0 else 0.0
+            fill_price, fill_fee = fill.price, fill.fee
+            measured = fill.measured
             if filled_qty <= 0:
                 post_qty = self._get_balance_value(symbol, log_error=False)
                 if post_qty is not None:
+                    # Quantity from the balance delta; the price stays the quote,
+                    # so this fill carries no execution price to measure.
                     filled_qty = max(0.0, balance_qty - post_qty)
+                    measured = False
 
             if filled_qty <= 0:
                 # Order was submitted and accepted (we have a uuid).
@@ -491,6 +585,11 @@ class Account:
             self.positions.remove(symbol)
             self._zero_balance_counts.pop(symbol, None)
             post_balance = self._get_balance_value("KRW", log_error=False) or 0.0
+            slip = (
+                self._measure_slippage("SELL", symbol, quote, fill_price, filled_qty)
+                if measured and quote
+                else None
+            )
             signal_data: dict[str, object] = {
                 "entry_price": entry_price,
                 "entry_time": entry_time,
@@ -512,6 +611,7 @@ class Account:
                     position_after={},
                     profit_pct=pnl_pct,
                     profit_krw=pnl_krw,
+                    slippage=slip,
                 )
             )
 
@@ -519,7 +619,10 @@ class Account:
                 f"[{self.name}] SELL {symbol}: {filled_qty:.8f} @ {fill_price:,.0f} ({pnl_pct:+.2f}%)"
             )
             send_telegram(
-                f"🔴 <b>SELL</b> [{self.name}] {symbol}\n{pnl_pct:+.2f}% ({pnl_krw:+,.0f} KRW)"
+                f"🔴 <b>SELL</b> · {self.name} · {symbol}\n"
+                f"{pnl_pct:+.2f}% · {pnl_krw:+,.0f} KRW\n"
+                f"{filled_qty:.8f} @ {fill_price:,.0f}"
+                f"{slippage.format_telegram(slip)}"
             )
             return True
 

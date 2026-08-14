@@ -7,6 +7,7 @@ The schema is intentionally rich so each row stands on its own as evidence:
 * signal_data  → captures the decision basis (target price, gate flags, etc.)
 * account_balance_krw + position_after  → portfolio state immediately after fill
 * fee / fee_currency  → real net P&L reconstruction
+* reference_price + slippage_pct/krw  → execution quality of each market order
 * is_live / notes  → distinguishes paper/live and manual interventions
 
 On startup, if a same-day CSV exists with an outdated header, it is rotated
@@ -20,7 +21,10 @@ import subprocess
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # keep this module pure stdlib at runtime — see scripts/backfill_missing_buys.py
+    from .slippage import Slippage
 
 log = logging.getLogger("vbo")
 
@@ -81,6 +85,11 @@ class Trade:
     profit_pct: float | None = None
     profit_krw: float | None = None
 
+    # Execution quality (see bot/slippage.py) — None when it couldn't be measured
+    reference_price: float | None = None  # quoted price the order was sent against
+    slippage_pct: float | None = None  # + = adverse (paid up on buy, sold down on sell)
+    slippage_krw: float | None = None  # + = adverse, cost of this fill
+
     # Provenance
     is_live: bool = True
     notes: str = ""
@@ -105,6 +114,7 @@ class Trade:
         account_balance_krw: float,
         position_after: dict[str, Any],
         order_type: str = "market",
+        slippage: "Slippage | None" = None,
         is_live: bool = True,
         notes: str = "",
     ) -> "Trade":
@@ -126,6 +136,9 @@ class Trade:
             signal_data=json.dumps(signal_data, sort_keys=True),
             account_balance_krw=account_balance_krw,
             position_after=json.dumps(position_after, sort_keys=True),
+            reference_price=slippage.reference_price if slippage else None,
+            slippage_pct=slippage.pct if slippage else None,
+            slippage_krw=slippage.krw if slippage else None,
             is_live=is_live,
             notes=notes,
         )
@@ -147,6 +160,7 @@ class Trade:
         profit_pct: float,
         profit_krw: float,
         order_type: str = "market",
+        slippage: "Slippage | None" = None,
         is_live: bool = True,
         notes: str = "",
     ) -> "Trade":
@@ -170,6 +184,9 @@ class Trade:
             position_after=json.dumps(position_after, sort_keys=True),
             profit_pct=profit_pct,
             profit_krw=profit_krw,
+            reference_price=slippage.reference_price if slippage else None,
+            slippage_pct=slippage.pct if slippage else None,
+            slippage_krw=slippage.krw if slippage else None,
             is_live=is_live,
             notes=notes,
         )
@@ -203,6 +220,9 @@ class TradeLogger:
         "position_after",
         "profit_pct",
         "profit_krw",
+        "reference_price",
+        "slippage_pct",
+        "slippage_krw",
         "is_live",
         "notes",
     ]

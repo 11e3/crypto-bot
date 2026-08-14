@@ -244,7 +244,7 @@ class TestNavSeriesWithFlows:
         """
         pts = [
             EquityPoint(date(2025, 5, 27), 10_000_000.0),  # pre-withdraw snapshot
-            EquityPoint(date(2025, 5, 28),  9_000_000.0),  # post-withdraw snapshot
+            EquityPoint(date(2025, 5, 28), 9_000_000.0),  # post-withdraw snapshot
         ]
         # Upbit-style: settle UTC date = day the flow happened.
         flows = [Flow(date(2025, 5, 27), -1_000_000.0, "withdraw")]

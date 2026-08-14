@@ -85,8 +85,10 @@ Upbit 금액가중수익률 기준 실계좌 성과입니다.
 백그라운드:
 
 - **Heartbeat**: 30초마다 `logs/.heartbeat` 갱신 (Docker healthcheck용)
-- **데일리 리포트 스케줄러**: 09:00–09:01 KST에 Telegram 리포트 전송 +
-  Twitter 파이프라인용 equity 스냅샷 + Upbit 자금흐름 동기화 트리거
+- **데일리 리포트 스케줄러**: 거래일당 1회, 09:00 KST 이후 Telegram 리포트
+  전송 (거래일 기준이라 틱이 밀려도 누락되지 않음) + Twitter 파이프라인용
+  equity 스냅샷 + Upbit 자금흐름 동기화 트리거. 시그널이 아직 없으면
+  `SIGNAL_WAIT_SEC`까지 기다린 뒤 전송
 
 종료: `SIGINT` / `SIGTERM` → `running=False` → 루프 정리 → PID 파일 삭제 →
 "Bot Stopped" Telegram 전송.
@@ -114,6 +116,14 @@ docker compose logs -f
 git pull
 docker compose restart
 ```
+
+### 3) push 시 자동 배포
+
+[.github/workflows/deploy.yml](.github/workflows/deploy.yml)이 `main` CI 통과
+후 봇 호스트에 SSH로 접속해 `git pull` + `systemctl restart bot`을 실행하고,
+`logs/.heartbeat`가 새로 갱신되는지 확인합니다. 안 올라오면 이전 커밋으로
+자동 롤백합니다. 서버 사전 설정과 필요한 repo Secret 4개는 해당 파일 상단에
+정리해 두었습니다.
 
 compose 파일은 `./logs`, `./data`, `./bot`, `./bot.py`를 마운트합니다. 로그와
 데이터는 컨테이너 재빌드 후에도 보존되고, 코드 마운트는 read-only입니다.
@@ -207,13 +217,18 @@ data/
 timestamp, date, order_id, strategy_name, strategy_version,
 symbol, side, order_type, price, qty, amount, fee, fee_currency,
 signal_data, account_balance_krw, position_after,
-profit_pct, profit_krw, is_live, notes
+profit_pct, profit_krw,
+reference_price, slippage_pct, slippage_krw, is_live, notes
 ```
 
 - `strategy_version`: 프로세스 시작 시점 short git SHA (레포 밖에서 실행되면
   `"unknown"`, 예를 들어 빌드된 이미지 내부).
 - `signal_data`, `position_after`: JSON 문자열.
 - `profit_pct` / `profit_krw`: BUY 행에서는 비어 있음.
+- `reference_price`: 주문 직전 조회가. `slippage_pct` / `slippage_krw`는
+  **불리한** 체결일 때 양수 (매수는 호가보다 비싸게, 매도는 싸게 체결).
+  거래소가 준 실제 체결 평균가이고 조회가도 성공한 경우에만 기록되며,
+  잔고 차이로 역산한 가격은 취득원가로는 쓰되 측정값으로 남기지 않습니다.
 - `notes`: 특수 케이스 구분 — `"pending-buy recovered"`,
   `"manual liquidation"`(`liquidate.py`에서 기록), 자유 코멘트 등.
 - 시작 시점에 파일이 있는데 헤더가 구식이면 `trades_<date>.vN.csv`로 회전
@@ -227,7 +242,17 @@ profit_pct, profit_krw, is_live, notes
 - **rate limit 분리**: 주문 vs. 시세 엔드포인트 별도 제한.
 - **API 실패 시 exponential backoff retry**.
 - **시그널 fail-closed**: 09:00 KST 거래일 롤오버에서 재계산 실패하면 stale
-  시그널로 매매하지 않고 30초마다 재시도.
+  시그널로 매매하지 않고 30초마다 재시도. 재계산은 직렬화되어, 진행 중일 때
+  들어온 스레드는 빈 결과를 받지 않고 대기 후 같은 결과를 공유합니다. 단
+  대기에는 상한(`RECALC_WAIT_SEC`)이 있습니다 — pyupbit이 timeout 없이
+  요청하므로 한 요청이 멈추면 모든 계좌 루프가 묶일 수 있기 때문입니다.
+- **캔들 신선도 검증**: 09:00:00 정각에는 Upbit에 새 일봉이 아직 없을 수 있고,
+  그러면 전일 `open`이 그날 목표가로 캐시되어 하루 종일 잘못된 기준으로
+  매매합니다. 마지막 캔들이 당일 거래일자가 될 때까지 재계산하고,
+  `STALE_CANDLE_GRACE_SEC`를 넘기면 영구 정지 대신 그대로 진행합니다.
+- **슬리피지 추적**: 모든 체결을 주문 직전 조회가와 비교해 측정 →
+  Trade CSV 기록, 데일리 리포트에 `SLIPPAGE_WINDOW_DAYS` 집계,
+  `Account.SLIPPAGE_ALERT_PCT` 초과 시 Telegram 경고.
 - **Pending buy 복구**: 매수는 체결됐는데 거래소가 제때 fill 응답을 안 주면
   pending 저장. 다음 틱에 `get_order` + 잔고 변화량으로 재조합하여 포지션
   반영. `PENDING_BUY_TIMEOUT_SEC` 초과(또는 종결 상태인데 0 체결)면 정리 +
@@ -239,6 +264,10 @@ profit_pct, profit_krw, is_live, notes
   청산됩니다. 분리하고 싶다면 별도 계좌를 쓰세요.
 - **Graceful shutdown**: `SIGINT` / `SIGTERM` 처리.
 - **Telegram 에러 스로틀**: 같은 키의 에러는 300초 쿨다운으로 합쳐서 전송.
+- **알림 배칭**: `batch_notifications()` 블록 안의 모든 전송을 Telegram 1건으로
+  합칩니다 — 매매 1패스당 1건(몇 종목이 체결되든), 시작 시 1건(배너 + 리포트).
+  ContextVar 기반이라 `asyncio.to_thread` 워커까지 전파되면서 계좌별 배치는
+  분리되고, 4096자를 넘을 때만 분할합니다.
 
 ## 테스트 / 품질
 
@@ -378,8 +407,9 @@ crypto-bot/
 │   ├── config.py                   # env 로더, Config, rate limiter, JSON 로거
 │   ├── logger.py                   # 풍부한 Trade dataclass + 회전 가능 CSV writer
 │   ├── market.py                   # 가격 조회 + DailySignals (VBO 계산)
+│   ├── slippage.py                 # 체결가 vs 조회가 측정 + CSV 집계
 │   ├── tracker.py                  # PositionTracker — 봇 관리 포지션만
-│   ├── utils.py                    # Telegram 전송 + 키 기반 에러 스로틀
+│   ├── utils.py                    # Telegram 전송/배칭 + 키 기반 에러 스로틀
 │   └── performance/                # Twitter 트랙레코드 파이프라인
 │       ├── equity.py               # CSV 히스토리 + flows 로더/writer (atomic)
 │       ├── flow_sync.py            # Upbit 입출금 → flows.csv
