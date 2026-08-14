@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from datetime import time as dt_time
 from threading import Lock
 
+import pandas as pd
 import pyupbit
 
 from .config import get_config, quotation_limiter
@@ -69,18 +70,18 @@ class DailySignals:
         return now.strftime("%Y-%m-%d")
 
     @staticmethod
-    def _candle_date(df) -> str | None:
+    def _candle_date(df: pd.DataFrame) -> str | None:
         """Trading date of the last daily candle, or None if it can't be read.
 
         pyupbit indexes daily candles by `candle_date_time_kst`, whose date part
         is exactly the trading date (Upbit's day candle opens at 09:00 KST).
         """
         try:
-            return df.index[-1].strftime("%Y-%m-%d")
+            return str(df.index[-1].strftime("%Y-%m-%d"))
         except (AttributeError, IndexError, ValueError):
             return None
 
-    def _is_stale(self, df, symbol: str, trading_date: str) -> bool:
+    def _is_stale(self, df: pd.DataFrame, symbol: str, trading_date: str) -> bool:
         """True when the last candle predates the trading day and we should wait.
 
         At 09:00:00 the new candle may not have appeared on Upbit's side yet.

@@ -371,8 +371,8 @@ class TestVBOBotRuntime:
             account = MagicMock()
             account.name = name
             account.balance.side_effect = lambda symbol, krw=krw: krw if symbol == "KRW" else 0.0
-            account.try_balance.side_effect = (
-                lambda symbol, krw=krw: krw if symbol == "KRW" else 0.0
+            account.try_balance.side_effect = lambda symbol, krw=krw: (
+                krw if symbol == "KRW" else 0.0
             )
             account.positions.get.return_value = None
             accounts.append(account)
