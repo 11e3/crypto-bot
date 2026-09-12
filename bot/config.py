@@ -130,8 +130,8 @@ def get_config() -> Config:
     symbols = tuple(s.strip() for s in os.getenv("SYMBOLS", "BTC,ETH").split(",") if s.strip())
     return Config(
         symbols=symbols,
-        ma_short=int(os.getenv("MA_SHORT", "5")),
-        btc_ma=int(os.getenv("BTC_MA", "20")),
+        ma_short=int(os.getenv("MA_SHORT", "3")),
+        btc_ma=int(os.getenv("BTC_MA", "30")),
         noise_ratio=float(os.getenv("NOISE_RATIO", "0.5")),
         telegram_token=os.getenv("TELEGRAM_BOT_TOKEN", ""),
         telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", ""),

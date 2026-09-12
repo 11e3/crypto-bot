@@ -147,8 +147,8 @@ ACCOUNT_1_SECRET_KEY=...
 
 ```env
 SYMBOLS=BTC,ETH      # 쉼표 구분, 공백 없이
-MA_SHORT=5           # exit signal용 EMA 기간
-BTC_MA=20            # BTC 강세장 entry filter용 SMA 기간
+MA_SHORT=3           # exit signal용 EMA 기간
+BTC_MA=30            # BTC 강세장 entry filter용 SMA 기간
 NOISE_RATIO=0.5      # 0 < ratio <= 1 (0.1–0.9 벗어나면 경고)
 
 TELEGRAM_BOT_TOKEN=...

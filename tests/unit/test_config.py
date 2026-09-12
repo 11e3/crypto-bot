@@ -184,8 +184,8 @@ class TestGetConfig:
         config = get_config()
 
         assert config.symbols == ("BTC", "ETH")
-        assert config.ma_short == 5
-        assert config.btc_ma == 20
+        assert config.ma_short == 3
+        assert config.btc_ma == 30
         assert config.noise_ratio == 0.5
 
     def test_get_config_from_env(self, set_env) -> None:

@@ -151,8 +151,8 @@ skipped with a warning.
 
 ```env
 SYMBOLS=BTC,ETH      # comma-separated, no spaces
-MA_SHORT=5           # EMA period for the exit signal
-BTC_MA=20            # SMA period for the BTC bull-market entry filter
+MA_SHORT=3           # EMA period for the exit signal
+BTC_MA=30            # SMA period for the BTC bull-market entry filter
 NOISE_RATIO=0.5      # 0 < ratio <= 1 (warns outside 0.1–0.9)
 
 TELEGRAM_BOT_TOKEN=...
