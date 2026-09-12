@@ -307,6 +307,21 @@ Live runs append a row to the standard trade CSV with `notes="manual
 liquidation"` so the daily backup and Twitter pipeline see manual sells in
 the same schema as automated ones. Skips dust positions worth `< 5000 KRW`.
 
+## Live vs Backtest Reconciliation (monthly)
+
+```bash
+python scripts/reconcile_live.py                                  # on the bot host
+python scripts/reconcile_live.py --logs ../crypto-bot-logs/logs --account sh --since 2026-05-14
+```
+
+Replays the live rules on Upbit daily candles with the `.env` parameters and
+matches every live round trip to the backtest trade with the same
+(symbol, entry day): `matched` (the gap is execution), `MISSED` (live skipped a
+signal), or `EXTRA` (live traded without one). It prints a monthly breakdown
+in approximate portfolio %p and exits 1 when the rolling 3-month
+live-minus-backtest gap exceeds `--threshold` (default ±3%p). If live tracks
+the backtest, a bad stretch comes from the market regime, not from execution.
+
 ## Live Track Record on Twitter (Optional)
 
 Posts daily / monthly performance updates from a CSV-backed equity history.
@@ -434,6 +449,7 @@ crypto-bot/
 │       └── twitter_client.py
 ├── scripts/
 │   ├── liquidate.py                # emergency liquidation (dry-run by default)
+│   ├── reconcile_live.py           # monthly live-vs-backtest trade reconciliation
 │   ├── post_daily_tweet.py
 │   ├── post_monthly_tweet.py
 │   └── backup_logs_to_github.sh    # daily mirror to private logs repo

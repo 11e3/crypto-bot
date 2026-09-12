@@ -293,6 +293,20 @@ python scripts/liquidate.py --execute  # 실제 시장가 청산
 일일 백업과 Twitter 파이프라인이 자동 매도와 동일 스키마로 인식합니다.
 가치 `< 5000 KRW` 더스트는 스킵합니다.
 
+## 라이브 vs 백테스트 대조 (월 1회)
+
+```bash
+python scripts/reconcile_live.py                                  # 봇 호스트에서
+python scripts/reconcile_live.py --logs ../crypto-bot-logs/logs --account sh --since 2026-05-14
+```
+
+`.env` 파라미터로 라이브 규칙을 Upbit 일봉에 재현한 뒤, 모든 라이브 매매를
+같은 (종목, 진입일)의 백테스트 매매와 짝지어 분류합니다: `matched`(차이는
+체결 비용), `MISSED`(라이브가 시그널을 놓침), `EXTRA`(시그널 없이 매매). 월별
+차이를 대략적인 포트폴리오 %p로 분해해 출력하고, 최근 3개월 누적 차이가
+`--threshold`(기본 ±3%p)를 넘으면 exit 1로 종료합니다. 라이브가 백테스트를
+따라가고 있다면 부진은 체결이 아니라 레짐 때문입니다.
+
 ## Twitter 트랙레코드 자동화 (선택)
 
 CSV 기반 equity 히스토리에서 일일 / 월간 성과 트윗을 자동 게시합니다.
@@ -419,6 +433,7 @@ crypto-bot/
 │       └── twitter_client.py
 ├── scripts/
 │   ├── liquidate.py                # 긴급 청산 (기본 dry-run)
+│   ├── reconcile_live.py           # 월간 라이브 vs 백테스트 매매 대조
 │   ├── post_daily_tweet.py
 │   ├── post_monthly_tweet.py
 │   └── backup_logs_to_github.sh    # private 로그 레포로 매일 미러링
