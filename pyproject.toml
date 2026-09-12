@@ -40,7 +40,9 @@ dev = [
     # installed locally. Bump these deliberately, as their own commit.
     "ruff==0.16.3",
     "mypy==2.3.0",
-    "pandas-stubs==3.0.5.260730",
+    # 3.0.x stubs need Python >=3.11. mypy only runs on 3.12 in CI, so the 3.10
+    # test job skips them instead of failing to resolve the dev extra.
+    "pandas-stubs==3.0.5.260730; python_version >= '3.11'",
     "pre-commit>=3.6.0",
 ]
 twitter = [
