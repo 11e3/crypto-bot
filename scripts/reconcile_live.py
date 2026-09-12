@@ -15,21 +15,23 @@ diverge, the breakdown says where. Per-trade returns are divided by the number
 of symbols to approximate portfolio %p (1/N sizing, no compounding) — enough to
 locate a gap, not a replacement for the equity curve.
 
-Meant to run monthly. Exits 1 when the latest rolling 3-month live-minus-
-backtest gap exceeds --threshold, so a cron wrapper can alert on it.
+Meant to run monthly (scripts/reconcile_monthly.sh does it from cron). Exits 1
+when the latest rolling 3-month live-minus-backtest gap exceeds --threshold.
 
 Usage:
   python scripts/reconcile_live.py [--logs DIR] [--account NAME ...]
-                                   [--since YYYY-MM-DD] [--threshold 3.0]
+                                   [--since YYYY-MM-DD] [--threshold 3.0] [--telegram]
 
   --logs:    directory holding <account>/trades_*.csv. Default "logs" (the bot
              host checkout); elsewhere, point it at <crypto-bot-logs>/logs.
   --account: default every account directory found under --logs.
-  --since:   first entry day to reconcile. Default 120 days ago.
+  --since:    first entry day to reconcile. Default 120 days ago.
+  --telegram: also send a digest (and any crash) to the bot's Telegram chat.
 """
 
 import argparse
 import csv
+import html
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -42,6 +44,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))  # run from anywhere, installed or not
 
 from bot.config import get_config, load_env  # noqa: E402
+from bot.utils import send_telegram  # noqa: E402
 
 STATUS = {"both": "matched", "left_only": "MISSED", "right_only": "EXTRA"}
 
@@ -284,48 +287,142 @@ def monthly_gap(m: pd.DataFrame, n_symbols: int) -> pd.DataFrame:
     return g
 
 
-def report(account: str, m: pd.DataFrame, live: pd.DataFrame, p: Params, threshold: float) -> bool:
-    """Print one account's reconciliation. Returns True when the 3-month gap breaches."""
-    print(f"\n{'=' * 90}\n[{account}]  entries since {m['entry_day'].min():%Y-%m-%d}\n{'=' * 90}")
+@dataclass
+class Summary:
+    """One account's reconciliation, shared by the console report and Telegram."""
+
+    account: str
+    trades: pd.DataFrame  # output of match()
+    months: pd.DataFrame  # output of monthly_gap()
+    live: pd.DataFrame  # closed live round trips in the window
+    threshold: float
+
+    @property
+    def counts(self) -> dict[str, int]:
+        c = self.trades[~self.trades["open"]]["status"].value_counts()
+        return {k: int(c.get(k, 0)) for k in ("matched", "MISSED", "EXTRA")}
+
+    @property
+    def fill_gaps(self) -> tuple[float, float]:
+        """Mean entry / exit price gap vs backtest on trades matched to the day."""
+        t = self.trades
+        ok = t[(t["status"] == "matched") & ~t["open"] & (t["exit_day_bt"] == t["exit_day_live"])]
+        return float(ok["entry_gap%"].mean()), float(ok["exit_gap%"].mean())
+
+    @property
+    def gap_3m(self) -> float:
+        return float(self.months["gap_3m"].iloc[-1]) if len(self.months) else 0.0
+
+    @property
+    def breach(self) -> bool:
+        return abs(self.gap_3m) > self.threshold
+
+    def live_stats(self) -> dict[str, float]:
+        net = self.live["net"]
+        wins, losses = net[net > 0], net[net <= 0]
+        return {
+            "n": len(net),
+            "win%": len(wins) / len(net) * 100 if len(net) else float("nan"),
+            "avg_win": wins.mean(),
+            "avg_loss": losses.mean(),
+            "payoff": wins.mean() / -losses.mean() if len(wins) and len(losses) else float("nan"),
+            "gross_krw": self.live["gross_krw"].sum(),
+            "fee_krw": self.live["fee_krw"].sum(),
+            "slip_krw": self.live["slip_krw"].sum(),
+        }
+
+    def recent(self, status: str, months: int = 3) -> list[str]:
+        """'BTC 07-04' labels for `status` trades exiting in the last `months` months."""
+        t = self.trades[(self.trades["status"] == status) & ~self.trades["open"]]
+        if len(self.months):
+            t = t[t["month"] > self.months.index[-1] - months]
+        return [f"{r.symbol} {r.entry_day:%m-%d}" for r in t.itertuples()]
+
+
+def summarize(
+    account: str, bt: pd.DataFrame, live: pd.DataFrame, p: Params, threshold: float
+) -> Summary:
+    trades = match(bt, live)
+    return Summary(
+        account=account,
+        trades=trades,
+        months=monthly_gap(trades, len(p.symbols)),
+        live=live.dropna(subset=["net"]),
+        threshold=threshold,
+    )
+
+
+def report(s: Summary, n_symbols: int) -> None:
+    t = s.trades
+    print(f"\n{'=' * 90}\n[{s.account}]  entries since {t['entry_day'].min():%Y-%m-%d}\n{'=' * 90}")
     cols = ["symbol", "entry_day", "status", "exit_day_bt", "exit_day_live", "net_bt",
             "net_live", "entry_gap%", "exit_gap%"]  # fmt: skip
-    table = m[cols].copy()
+    table = t[cols].copy()
     table["entry_day"] = table["entry_day"].dt.strftime("%m-%d")
     for side in ("bt", "live"):
-        took = m[f"entry_px_{side}"].notna()
+        took = t[f"entry_px_{side}"].notna()
         exit_day = table[f"exit_day_{side}"].dt.strftime("%m-%d")
         table[f"exit_day_{side}"] = exit_day.where(took, "-").fillna("open")
     print(table.to_string(index=False, float_format=lambda x: f"{x:+.2f}"))
 
-    ok = m[(m["status"] == "matched") & ~m["open"] & (m["exit_day_bt"] == m["exit_day_live"])]
-    counts = m[~m["open"]]["status"].value_counts()
+    c = s.counts
+    entry_gap, exit_gap = s.fill_gaps
     print(
-        f"\nclosed trades: matched {counts.get('matched', 0)} · MISSED {counts.get('MISSED', 0)} "
-        f"· EXTRA {counts.get('EXTRA', 0)}  | same-day matches: entry gap "
-        f"{ok['entry_gap%'].mean():+.3f}% · exit gap {ok['exit_gap%'].mean():+.3f}%"
+        f"\nclosed trades: matched {c['matched']} · MISSED {c['MISSED']} · EXTRA {c['EXTRA']}"
+        f"  | same-day matches: entry gap {entry_gap:+.3f}% · exit gap {exit_gap:+.3f}%"
     )
+    print(f"\nMonthly, approx. portfolio %p (per-trade net / {n_symbols} symbols):")
+    print(s.months.to_string(float_format=lambda x: f"{x:+.2f}"))
 
-    g = monthly_gap(m, len(p.symbols))
-    print(f"\nMonthly, approx. portfolio %p (per-trade net / {len(p.symbols)} symbols):")
-    print(g.to_string(float_format=lambda x: f"{x:+.2f}"))
-
-    closed = live.dropna(subset=["net"])
-    closed = closed[closed["entry_day"] >= m["entry_day"].min()]
-    if len(closed):
-        wins, losses = closed[closed["net"] > 0]["net"], closed[closed["net"] <= 0]["net"]
-        payoff = wins.mean() / -losses.mean() if len(wins) and len(losses) else float("nan")
+    if len(s.live):
+        st = s.live_stats()
         print(
-            f"\nlive: N={len(closed)} win {len(wins) / len(closed) * 100:.1f}% · avg win "
-            f"{wins.mean():+.2f}% · avg loss {losses.mean():+.2f}% · payoff {payoff:.2f}"
-            f"\n      gross {closed['gross_krw'].sum():+,.0f} KRW · fees {closed['fee_krw'].sum():,.0f}"
-            f" KRW · measured slippage {closed['slip_krw'].sum():,.0f} KRW"
+            f"\nlive: N={st['n']} win {st['win%']:.1f}% · avg win {st['avg_win']:+.2f}% · "
+            f"avg loss {st['avg_loss']:+.2f}% · payoff {st['payoff']:.2f}"
+            f"\n      gross {st['gross_krw']:+,.0f} KRW · fees {st['fee_krw']:,.0f} KRW"
+            f" · measured slippage {st['slip_krw']:,.0f} KRW"
         )
+    flag = "BREACH — check execution/bugs" if s.breach else "ok"
+    print(f"\nrolling 3-month gap {s.gap_3m:+.2f}%p (threshold ±{s.threshold:.1f}%p): {flag}")
 
-    latest = float(g["gap_3m"].iloc[-1]) if len(g) else 0.0
-    breach = abs(latest) > threshold
-    flag = "BREACH — check execution/bugs" if breach else "ok"
-    print(f"\nrolling 3-month gap {latest:+.2f}%p (threshold ±{threshold:.1f}%p): {flag}")
-    return breach
+
+def telegram_message(summaries: list[Summary], p: Params, since: pd.Timestamp) -> str:
+    """Compact HTML digest: one block per account, flagged when the gap breaches."""
+    lines = [
+        f"🧾 <b>Live vs Backtest</b> · {datetime.now(timezone.utc):%Y-%m-%d}",
+        f"<i>since {since:%Y-%m-%d} · exit EMA{p.ma_short} · entry BTC SMA{p.btc_ma}"
+        f" · K {p.noise_ratio}</i>",
+    ]
+    for s in summaries:
+        icon = "⚠️" if s.breach else "✅"
+        c = s.counts
+        entry_gap, exit_gap = s.fill_gaps
+        lines += [
+            "",
+            f"<b>{html.escape(s.account)}</b> {icon} 3m gap {s.gap_3m:+.2f}%p"
+            f" <i>(limit ±{s.threshold:.1f})</i>",
+            f"  {c['matched']} matched · {c['MISSED']} missed · {c['EXTRA']} extra",
+            f"  fills vs BT: entry {entry_gap:+.2f}% · exit {exit_gap:+.2f}%",
+        ]
+        # Last complete month: on the 1st, the current one holds only the 09:00 sells
+        last = pd.Period(current_trading_day(), "M") - 1
+        if last in s.months.index:
+            row = s.months.loc[last]
+            lines.append(f"  {last}: BT {row['backtest']:+.2f}%p · live {row['live']:+.2f}%p")
+        if len(s.live):
+            st = s.live_stats()
+            lines.append(
+                f"  live: {st['n']} trades · win {st['win%']:.0f}% · payoff {st['payoff']:.2f}"
+                f" · fees {st['fee_krw']:,.0f} KRW"
+            )
+        for status in ("MISSED", "EXTRA"):
+            recent = s.recent(status)
+            if recent:
+                more = f" +{len(recent) - 6}" if len(recent) > 6 else ""
+                lines.append(f"  {status.lower()} (3m): {', '.join(recent[:6])}{more}")
+        if s.breach:
+            lines.append("  → live has drifted from its backtest: check fills, downtime, bugs")
+    return "\n".join(lines)
 
 
 def main() -> int:
@@ -334,9 +431,19 @@ def main() -> int:
     ap.add_argument("--account", action="append")
     ap.add_argument("--since", type=pd.Timestamp)
     ap.add_argument("--threshold", type=float, default=3.0)
+    ap.add_argument("--telegram", action="store_true", help="also send a digest to Telegram")
     args = ap.parse_args()
 
     load_env(str(ROOT / ".env"))
+    try:
+        return run(args)
+    except Exception as e:
+        if args.telegram:  # an unattended run must not fail silently
+            send_telegram(f"⚠️ <b>Reconciliation failed</b>\n{html.escape(repr(e))}")
+        raise
+
+
+def run(args: argparse.Namespace) -> int:
     cfg = get_config()
     p = Params(cfg.symbols, cfg.ma_short, cfg.btc_ma, cfg.noise_ratio, cfg.FEE)
     since = args.since or current_trading_day() - timedelta(days=120)
@@ -344,8 +451,7 @@ def main() -> int:
         d.name for d in args.logs.iterdir() if d.is_dir() and any(d.glob("trades_*.csv"))
     )
     if not accounts:
-        print(f"No trade logs under {args.logs}")
-        return 1
+        raise RuntimeError(f"No trade logs under {args.logs.resolve()}")
     print(
         f"Params: {','.join(p.symbols)} · K={p.noise_ratio} · exit EMA{p.ma_short} · "
         f"entry BTC>SMA{p.btc_ma} · fee {p.fee * 100:.2f}%/side"
@@ -361,12 +467,16 @@ def main() -> int:
     )
     bt = bt[bt["entry_day"] >= since]
 
-    breach = False
+    summaries = []
     for account in accounts:
         live = round_trips(load_fills(args.logs, account), p.fee)
-        live = live[live["entry_day"] >= since]
-        breach |= report(account, match(bt, live), live, p, args.threshold)
-    return 1 if breach else 0
+        s = summarize(account, bt, live[live["entry_day"] >= since], p, args.threshold)
+        report(s, len(p.symbols))
+        summaries.append(s)
+
+    if args.telegram and not send_telegram(telegram_message(summaries, p, since)):
+        print("Telegram send failed (token/chat id missing or API error)", file=sys.stderr)
+    return 1 if any(s.breach for s in summaries) else 0
 
 
 if __name__ == "__main__":

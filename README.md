@@ -322,6 +322,13 @@ in approximate portfolio %p and exits 1 when the rolling 3-month
 live-minus-backtest gap exceeds `--threshold` (default ±3%p). If live tracks
 the backtest, a bad stretch comes from the market regime, not from execution.
 
+To get it monthly on Telegram, add one crontab line on the bot host (see the
+header of [`scripts/reconcile_monthly.sh`](scripts/reconcile_monthly.sh)):
+
+```cron
+40 9 1 * * /opt/crypto-bot/scripts/reconcile_monthly.sh >> /opt/crypto-bot/logs/reconcile.log 2>&1
+```
+
 ## Live Track Record on Twitter (Optional)
 
 Posts daily / monthly performance updates from a CSV-backed equity history.
@@ -450,6 +457,7 @@ crypto-bot/
 ├── scripts/
 │   ├── liquidate.py                # emergency liquidation (dry-run by default)
 │   ├── reconcile_live.py           # monthly live-vs-backtest trade reconciliation
+│   ├── reconcile_monthly.sh        # cron wrapper: reconcile + Telegram digest
 │   ├── post_daily_tweet.py
 │   ├── post_monthly_tweet.py
 │   └── backup_logs_to_github.sh    # daily mirror to private logs repo

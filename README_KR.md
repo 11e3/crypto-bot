@@ -307,6 +307,13 @@ python scripts/reconcile_live.py --logs ../crypto-bot-logs/logs --account sh --s
 `--threshold`(기본 ±3%p)를 넘으면 exit 1로 종료합니다. 라이브가 백테스트를
 따라가고 있다면 부진은 체결이 아니라 레짐 때문입니다.
 
+매월 Telegram으로 받으려면 봇 호스트 crontab에 한 줄 추가하세요
+([`scripts/reconcile_monthly.sh`](scripts/reconcile_monthly.sh) 헤더 참고):
+
+```cron
+40 9 1 * * /opt/crypto-bot/scripts/reconcile_monthly.sh >> /opt/crypto-bot/logs/reconcile.log 2>&1
+```
+
 ## Twitter 트랙레코드 자동화 (선택)
 
 CSV 기반 equity 히스토리에서 일일 / 월간 성과 트윗을 자동 게시합니다.
@@ -434,6 +441,7 @@ crypto-bot/
 ├── scripts/
 │   ├── liquidate.py                # 긴급 청산 (기본 dry-run)
 │   ├── reconcile_live.py           # 월간 라이브 vs 백테스트 매매 대조
+│   ├── reconcile_monthly.sh        # cron 래퍼: 대조 + Telegram 요약
 │   ├── post_daily_tweet.py
 │   ├── post_monthly_tweet.py
 │   └── backup_logs_to_github.sh    # private 로그 레포로 매일 미러링

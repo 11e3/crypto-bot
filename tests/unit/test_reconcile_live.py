@@ -201,3 +201,36 @@ class TestMatch:
         assert g["missed"] == pytest.approx(1.0)
         assert g["extra"] == pytest.approx(-0.5)
         assert g["gap"] == pytest.approx(g["execution"] + g["missed"] + g["extra"])
+
+
+class TestTelegramDigest:
+    P = ("BTC", "ETH"), 3, 30, 0.5, FEE
+
+    @staticmethod
+    def _live(trades: pd.DataFrame) -> pd.DataFrame:
+        return trades.assign(gross_krw=0.0, fee_krw=10.0, slip_krw=0.0)
+
+    def test_within_threshold(self, rl: ModuleType) -> None:
+        bt = TestMatch._trades([("BTC", "2026-07-01", "2026-07-03", 4.0)])
+        live = self._live(TestMatch._trades([("BTC", "2026-07-01", "2026-07-03", 3.8)]))
+        s = rl.summarize("sh", bt, live, rl.Params(*self.P), threshold=3.0)
+
+        msg = rl.telegram_message([s], rl.Params(*self.P), _day("2026-05-14"))
+
+        assert not s.breach
+        assert "<b>sh</b> ✅" in msg
+        assert "1 matched · 0 missed · 0 extra" in msg
+        assert "missed (3m)" not in msg
+
+    def test_breach_lists_the_trades_behind_it(self, rl: ModuleType) -> None:
+        bt = TestMatch._trades([("ETH", "2026-08-19", "2026-08-29", 24.0)])
+        live = self._live(TestMatch._trades([("ETH", "2026-08-21", "2026-08-29", 2.5)]))
+        s = rl.summarize("<sh>", bt, live, rl.Params(*self.P), threshold=3.0)
+
+        msg = rl.telegram_message([s], rl.Params(*self.P), _day("2026-05-14"))
+
+        assert s.breach  # (2.5 - 24) / 2 symbols = -10.75%p
+        assert "<b>&lt;sh&gt;</b> ⚠️" in msg  # account names are escaped for HTML mode
+        assert "missed (3m): ETH 08-19" in msg
+        assert "extra (3m): ETH 08-21" in msg
+        assert "check fills, downtime, bugs" in msg
