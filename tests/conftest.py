@@ -11,6 +11,18 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def no_live_flow_requests() -> Generator[MagicMock, None, None]:
+    """The flow sync reads Upbit over HTTP; no test may reach the network.
+
+    Every list answers 200 with no rows unless a test patches it itself.
+    """
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = []
+    with patch("bot.performance.flow_sync.requests.get", return_value=resp) as get:
+        yield get
+
+
+@pytest.fixture(autouse=True)
 def clean_env() -> Generator[None, None, None]:
     """Clean environment variables before and after each test."""
     # Store original env

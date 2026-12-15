@@ -10,6 +10,13 @@ Sign convention (matches what TWR expects):
 * Deposit  flow_krw = +(amount − fee)   (net amount that hit the balance)
 * Withdraw flow_krw = −(amount + fee)   (gross amount that left the balance)
 
+Fetching: the lists are read with `UpbitFlowClient`, which sends the query as
+URL parameters. pyupbit's own `get_deposit_list` / `get_withdraw_list` send it
+as a GET *body*; since 2026-11-30 Upbit answers that with a 403 HTML page,
+which pyupbit swallows and turns into `None`. That read as "no flows" and a
+withdrawal was booked as a trading loss. A failed fetch is therefore an error
+here (`FlowSyncError`), never an empty list.
+
 Date convention: `done_at` (the moment Upbit settled the flow), converted
 to UTC date. The bot's daily snapshot at 09:00 KST = 00:00 UTC means the
 first snapshot to *include* a flow is on the next UTC date after settlement.
@@ -20,7 +27,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
+
+import requests
 
 from .equity import DEFAULT_FLOWS_PATH, Flow, merge_flows
 
@@ -31,6 +40,66 @@ log = logging.getLogger("vbo")
 # also tolerates Upbit's older lowercase state values. Filtering both flow types
 # on ACCEPTED (the deposit-only value) silently dropped every completed withdrawal.
 _TERMINAL_STATE = {"deposit": "ACCEPTED", "withdraw": "DONE"}
+
+
+_API_BASE = "https://api.upbit.com/v1"
+_PAGE_LIMIT = 100
+_MAX_PAGES = 20
+_TIMEOUT_SEC = 10
+
+
+class FlowSyncError(RuntimeError):
+    """One or more flow lists could not be fetched.
+
+    Raised *after* the flows that were fetched have been merged; `added` is
+    how many of those were new.
+    """
+
+    def __init__(self, failures: list[str], added: int) -> None:
+        super().__init__("; ".join(failures))
+        self.failures = failures
+        self.added = added
+
+
+class _SignsRequests(Protocol):
+    def _request_headers(self, query: Any = None) -> dict: ...
+
+
+class UpbitFlowClient:
+    """Reads deposit / withdraw lists with the query in the URL.
+
+    Wraps a `pyupbit.Upbit` only for its request signing. Raises on any
+    non-200 or non-list answer instead of returning None.
+    """
+
+    def __init__(self, api: _SignsRequests) -> None:
+        self._api = api
+
+    def _list(self, resource: str, currency: str) -> list[dict]:
+        out: list[dict] = []
+        for page in range(1, _MAX_PAGES + 1):
+            query: dict[str, str | int] = {"currency": currency, "limit": _PAGE_LIMIT, "page": page}
+            resp = requests.get(
+                f"{_API_BASE}/{resource}",
+                headers=self._api._request_headers(query),
+                params=query,
+                timeout=_TIMEOUT_SEC,
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(f"{resource} HTTP {resp.status_code}")
+            rows = resp.json()
+            if not isinstance(rows, list):
+                raise RuntimeError(f"{resource} returned {type(rows).__name__}, not a list")
+            out.extend(rows)
+            if len(rows) < _PAGE_LIMIT:
+                break
+        return out
+
+    def get_deposit_list(self, currency: str) -> list[dict]:
+        return self._list("deposits", currency)
+
+    def get_withdraw_list(self, currency: str) -> list[dict]:
+        return self._list("withdraws", currency)
 
 
 class _UpbitLike(Protocol):
@@ -115,30 +184,34 @@ def _flow_from_record(
     )
 
 
-def _collect_flows(account: _AccountSource) -> list[Flow]:
+def _collect_flows(account: _AccountSource) -> tuple[list[Flow], list[str]]:
+    """Fetch one account's flows. Returns (flows, failure messages).
+
+    A list that raises or comes back as None is a failure, not "no flows":
+    pyupbit returns None when it swallowed an API error.
+    """
     flows: list[Flow] = []
+    failures: list[str] = []
 
-    try:
-        deposits = account.api.get_deposit_list("KRW") or []
-    except Exception as e:
-        log.warning(f"[{account.name}] deposit list fetch failed: {e}")
-        deposits = []
-    for record in deposits:
-        f = _flow_from_record(record, sign=+1, account_name=account.name, kind="deposit")
-        if f is not None:
-            flows.append(f)
+    fetchers = (
+        ("deposit", +1, account.api.get_deposit_list),
+        ("withdraw", -1, account.api.get_withdraw_list),
+    )
+    for kind, sign, fetch in fetchers:
+        try:
+            records = fetch("KRW")
+            if records is None:
+                raise RuntimeError("no answer (None)")
+        except Exception as e:
+            log.warning(f"[{account.name}] {kind} list fetch failed: {e}")
+            failures.append(f"{account.name} {kind} list: {e}")
+            continue
+        for record in records:
+            f = _flow_from_record(record, sign=sign, account_name=account.name, kind=kind)
+            if f is not None:
+                flows.append(f)
 
-    try:
-        withdraws = account.api.get_withdraw_list("KRW") or []
-    except Exception as e:
-        log.warning(f"[{account.name}] withdraw list fetch failed: {e}")
-        withdraws = []
-    for record in withdraws:
-        f = _flow_from_record(record, sign=-1, account_name=account.name, kind="withdraw")
-        if f is not None:
-            flows.append(f)
-
-    return flows
+    return flows, failures
 
 
 def sync_flows(
@@ -150,12 +223,19 @@ def sync_flows(
 
     Returns the count of new flows added. Re-runs after first sync are
     no-ops as long as no new flows have settled.
+
+    Raises `FlowSyncError` if any list could not be fetched - after merging
+    whatever was fetched, so one failing list does not hold back the rest.
     """
     sources = [_AccountSource(name=n, api=a) for n, a in accounts]
     collected: list[Flow] = []
+    failures: list[str] = []
     for src in sources:
-        collected.extend(_collect_flows(src))
+        flows, failed = _collect_flows(src)
+        collected.extend(flows)
+        failures.extend(failed)
 
-    if not collected:
-        return 0
-    return merge_flows(collected, path=path)
+    added = merge_flows(collected, path=path) if collected else 0
+    if failures:
+        raise FlowSyncError(failures, added)
+    return added

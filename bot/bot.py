@@ -17,7 +17,7 @@ from .account import Account
 from .config import get_config
 from .market import DailySignals, Signal, get_price
 from .performance.equity import append_snapshot
-from .performance.flow_sync import sync_flows
+from .performance.flow_sync import FlowSyncError, UpbitFlowClient, sync_flows
 from .utils import abatch_notifications, send_telegram, send_telegram_error
 
 log = logging.getLogger("vbo")
@@ -307,11 +307,19 @@ class VBOBot:
         # Must run BEFORE the snapshot so today's flow is on file when the
         # tweet script later subtracts it from the equity change.
         try:
-            added = sync_flows([(a.name, a._api) for a in tracked])
+            added = sync_flows([(a.name, UpbitFlowClient(a._api)) for a in tracked])
             if added:
                 log.info(f"Flow sync: {added} new flow(s) recorded")
+        except FlowSyncError as e:
+            # An unrecorded deposit/withdrawal is booked as trading P&L by the
+            # track record, so a failed fetch must be seen, not just logged.
+            if e.added:
+                log.info(f"Flow sync: {e.added} new flow(s) recorded")
+            log.error(f"Flow sync incomplete: {e}")
+            send_telegram_error(f"Flow sync incomplete — {e}", key="flow_sync")
         except Exception as e:
-            log.warning(f"Flow sync failed: {e}")
+            log.error(f"Flow sync failed: {e}")
+            send_telegram_error(f"Flow sync failed — {e}", key="flow_sync")
 
         # Record tracked-equity for the Twitter track-record automation.
         # Idempotent on same-day re-runs; bot restarts intra-day just overwrite.

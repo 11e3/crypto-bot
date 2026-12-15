@@ -8,6 +8,7 @@ import pytest
 
 from bot.bot import KST, VBOBot
 from bot.market import DailySignals, Signal
+from bot.performance.flow_sync import FlowSyncError, UpbitFlowClient
 from bot.tracker import Position
 from bot.utils import send_telegram
 
@@ -686,7 +687,12 @@ class TestVBOBotRuntime:
             bot._daily_report({})
 
         ((accounts_arg,), _) = mock_sync.call_args
-        assert accounts_arg == [("acc1", api_obj)]
+        # The account's client is wrapped: pyupbit's own list calls send the
+        # query as a GET body, which Upbit answers with 403 since 2026-11-30.
+        ((name, client),) = accounts_arg
+        assert name == "acc1"
+        assert isinstance(client, UpbitFlowClient)
+        assert client._api is api_obj
 
     def test_daily_report_swallows_flow_sync_failure(self) -> None:
         """A flow_sync failure must not break the Telegram report or snapshot."""
@@ -702,6 +708,7 @@ class TestVBOBotRuntime:
         with (
             patch("bot.bot.get_config", return_value=cfg),
             patch("bot.bot.send_telegram") as mock_send,
+            patch("bot.bot.send_telegram_error") as mock_error,
             patch("bot.bot.sync_flows", side_effect=RuntimeError("upbit down")),
             patch("bot.bot.append_snapshot") as mock_snap,
         ):
@@ -709,6 +716,33 @@ class TestVBOBotRuntime:
 
         assert mock_send.called
         assert mock_snap.called  # snapshot still runs after sync failure
+        mock_error.assert_called_once()  # ...but the failure is not silent
+
+    def test_daily_report_alerts_when_a_flow_list_cannot_be_fetched(self) -> None:
+        """An unfetched withdrawal is booked as a trading loss: it must be seen."""
+        bot = self._make_bot()
+        account = MagicMock()
+        account.name = "acc1"
+        account.balance.return_value = 100_000.0
+        account.try_balance.return_value = 100_000.0
+        account.positions.get.return_value = None
+        bot.accounts = [account]
+        cfg = MagicMock(symbols=("BTC",), ma_short=5, btc_ma=20)
+        failure = FlowSyncError(["acc1 withdraw list: withdraws HTTP 403"], added=1)
+
+        with (
+            patch("bot.bot.get_config", return_value=cfg),
+            patch("bot.bot.send_telegram"),
+            patch("bot.bot.send_telegram_error") as mock_error,
+            patch("bot.bot.sync_flows", side_effect=failure),
+            patch("bot.bot.append_snapshot") as mock_snap,
+        ):
+            bot._daily_report({})
+
+        mock_error.assert_called_once()
+        assert "withdraws HTTP 403" in mock_error.call_args[0][0]
+        assert mock_error.call_args.kwargs["key"] == "flow_sync"
+        assert mock_snap.called
 
     @pytest.mark.asyncio
     async def test_heartbeat_writes_once(self, temp_dir) -> None:

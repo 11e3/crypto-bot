@@ -2,10 +2,12 @@
 
 from datetime import date
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+
+import pytest
 
 from bot.performance.equity import load_flows
-from bot.performance.flow_sync import sync_flows
+from bot.performance.flow_sync import FlowSyncError, UpbitFlowClient, sync_flows
 
 
 def _accepted_deposit(uuid: str, amount: str, done_at: str, fee: str = "0") -> dict:
@@ -151,14 +153,29 @@ class TestSyncFlows:
         assert second == 0
         assert len(load_flows(p)) == 1
 
-    def test_api_exception_falls_through(self, temp_dir: Path) -> None:
+    def test_api_exception_is_reported_after_merging_the_rest(self, temp_dir: Path) -> None:
         p = temp_dir / "flows.csv"
         api = MagicMock()
         api.get_deposit_list.side_effect = RuntimeError("Upbit down")
-        api.get_withdraw_list.return_value = []
-        # Should not raise — failed account just contributes 0 flows.
-        added = sync_flows([("Main", api)], path=p)
-        assert added == 0
+        api.get_withdraw_list.return_value = [
+            _done_withdraw("u-w-1", "500000", "2026-11-30T13:33:13+09:00")
+        ]
+        with pytest.raises(FlowSyncError) as exc:
+            sync_flows([("Main", api)], path=p)
+        assert exc.value.added == 1
+        assert "Main deposit list" in str(exc.value)
+        # The list that did answer is still on file.
+        assert [f.flow for f in load_flows(p)] == [-501000.0]
+
+    def test_none_answer_is_a_failure_not_no_flows(self, temp_dir: Path) -> None:
+        """pyupbit returns None when it swallowed an API error (2026-11-30: a 403)."""
+        p = temp_dir / "flows.csv"
+        api = _api()
+        api.get_withdraw_list.return_value = None
+        with pytest.raises(FlowSyncError) as exc:
+            sync_flows([("Main", api)], path=p)
+        assert exc.value.added == 0
+        assert "Main withdraw list" in str(exc.value)
 
     def test_multiple_accounts_aggregate(self, temp_dir: Path) -> None:
         p = temp_dir / "flows.csv"
@@ -170,3 +187,78 @@ class TestSyncFlows:
         notes = {f.note for f in flows}
         assert any("acc1" in n for n in notes)
         assert any("acc2" in n for n in notes)
+
+
+def _resp(status: int, payload: object) -> MagicMock:
+    r = MagicMock()
+    r.status_code = status
+    r.json.return_value = payload
+    return r
+
+
+class TestUpbitFlowClient:
+    def test_query_goes_in_the_url_and_is_signed(self) -> None:
+        signer = MagicMock()
+        signer._request_headers.return_value = {"Authorization": "Bearer x"}
+        rows = [_done_withdraw("u-w-1", "500000", "2026-11-30T13:33:13+09:00")]
+        with patch("bot.performance.flow_sync.requests.get", return_value=_resp(200, rows)) as get:
+            out = UpbitFlowClient(signer).get_withdraw_list("KRW")
+
+        assert out == rows
+        query = {"currency": "KRW", "limit": 100, "page": 1}
+        signer._request_headers.assert_called_once_with(query)
+        args, kwargs = get.call_args
+        assert args[0].endswith("/v1/withdraws")
+        assert kwargs["params"] == query
+        assert "data" not in kwargs  # a GET body is what Upbit answers with 403
+        assert kwargs["headers"] == {"Authorization": "Bearer x"}
+
+    def test_non_200_raises(self) -> None:
+        signer = MagicMock()
+        with (
+            patch("bot.performance.flow_sync.requests.get", return_value=_resp(403, None)),
+            pytest.raises(RuntimeError, match="deposits HTTP 403"),
+        ):
+            UpbitFlowClient(signer).get_deposit_list("KRW")
+
+    def test_non_list_answer_raises(self) -> None:
+        signer = MagicMock()
+        with (
+            patch(
+                "bot.performance.flow_sync.requests.get",
+                return_value=_resp(200, {"error": {"name": "x"}}),
+            ),
+            pytest.raises(RuntimeError, match="not a list"),
+        ):
+            UpbitFlowClient(signer).get_withdraw_list("KRW")
+
+    def test_reads_further_pages_until_a_short_one(self) -> None:
+        signer = MagicMock()
+        full = [
+            _accepted_deposit(f"u-{i}", "1000", "2024-03-15T11:24:53+09:00") for i in range(100)
+        ]
+        last = [_accepted_deposit("u-last", "1000", "2024-03-15T11:24:53+09:00")]
+        with patch(
+            "bot.performance.flow_sync.requests.get",
+            side_effect=[_resp(200, full), _resp(200, last)],
+        ) as get:
+            out = UpbitFlowClient(signer).get_deposit_list("KRW")
+
+        assert len(out) == 101
+        assert [c.kwargs["params"]["page"] for c in get.call_args_list] == [1, 2]
+
+    def test_end_to_end_records_the_withdrawal(self, temp_dir: Path) -> None:
+        p = temp_dir / "flows.csv"
+        signer = MagicMock()
+        rows = [_done_withdraw("u-w-1", "500000", "2026-11-30T13:33:13+09:00")]
+
+        def fake_get(url: str, **kwargs: object) -> MagicMock:
+            return _resp(200, rows if url.endswith("/withdraws") else [])
+
+        with patch("bot.performance.flow_sync.requests.get", side_effect=fake_get):
+            added = sync_flows([("sh", UpbitFlowClient(signer))], path=p)
+
+        assert added == 1
+        flows = load_flows(p)
+        assert flows[0].date == date(2026, 11, 30)
+        assert flows[0].flow == -501000.0
