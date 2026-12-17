@@ -18,13 +18,15 @@ Real-account performance based on Upbit money-weighted return.
 |---|---|---|---|---|
 | 2024 | Jan 1 – Dec 31 | **+101.26%** | +17,217,701 KRW | 17,002,818 KRW |
 | 2025 | Jan 1 – Dec 31 | **+19.28%** | +6,732,533 KRW | 34,915,469 KRW |
-| 2026 | Jan 1 – Feb 28 | **+8.58%** | +1,250,766 KRW | 14,562,661 KRW |
+| 2026 | Jan 1 – Dec 16 | **−13.12%** | −2,317,810 KRW | 17,658,716 KRW |
+
+The 2024 result came from an earlier, XRP-centered strategy, not the one in this repo.
 
 <table>
 <tr>
 <td align="center"><b>2024</b></td>
 <td align="center"><b>2025</b></td>
-<td align="center"><b>2026 (Jan–Feb)</b></td>
+<td align="center"><b>2026 (YTD)</b></td>
 </tr>
 <tr>
 <td><img src="images/2024.jpg" width="240"/></td>
