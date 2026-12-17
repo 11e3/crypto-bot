@@ -23,6 +23,8 @@ from .utils import abatch_notifications, send_telegram, send_telegram_error
 log = logging.getLogger("vbo")
 DAILY_REPORT_HOUR = 9  # KST 09:00
 SIGNAL_WAIT_SEC = 300.0  # how long the daily report waits for signals to appear
+SELL_RETRY_SEC = 30.0  # pause between attempts at an opening sell that failed
+STALL_SEC = 300.0  # an account loop silent for this long is considered hung
 KST = timezone(timedelta(hours=9))
 HEARTBEAT_PATH = Path("logs/.heartbeat")
 PID_PATH = Path("logs/.pid")
@@ -45,6 +47,7 @@ class VBOBot:
         self.signals = DailySignals()
         self.running = False
         self._last_report_date: str | None = None
+        self._last_tick: dict[str, float] = {}  # account -> monotonic time of last pass
         self._load_accounts()
         signal.signal(signal.SIGINT, lambda *_: setattr(self, "running", False))
         signal.signal(signal.SIGTERM, lambda *_: setattr(self, "running", False))
@@ -78,15 +81,18 @@ class VBOBot:
         """Trading loop for single account."""
         cfg = get_config()
         last_trading_date: str | None = None
-        sell_checked_for_date: bool = False  # opening sell runs exactly once per day
+        sells_done: set[str] = set()  # symbols whose opening sell is settled today
+        next_sell_at = 0.0
 
         while self.running:
+            self._last_tick[account.name] = time.monotonic()
             try:
                 # Detect trading-day rollover (09:00 KST)
                 trading_date = DailySignals._trading_date()
                 if trading_date != last_trading_date:
                     last_trading_date = trading_date
-                    sell_checked_for_date = False
+                    sells_done.clear()
+                    next_sell_at = 0.0
                     # Let the new daily candle settle on Upbit's side before the
                     # first recalc. `await` — a bare sleep here froze the event
                     # loop (every account plus the report scheduler) for a second.
@@ -108,29 +114,35 @@ class VBOBot:
                         await asyncio.sleep(10)
                         continue
 
-                    # Opening sell: runs ONCE per trading day (at 09:00 KST) when signals
-                    # first arrive. Positions entered during the current session are never
-                    # sold intra-day.
-                    if not sell_checked_for_date:
+                    # Opening sell: settled ONCE per symbol per trading day, when its
+                    # signal first arrives. A sell that fails, or a signal that is
+                    # missing, stays open and is retried — giving up here would hold
+                    # the position for another full day. Positions entered during the
+                    # current session are never sold intra-day.
+                    if len(sells_done) < len(cfg.symbols) and time.monotonic() >= next_sell_at:
                         session_start = _session_start_kst()
                         for symbol in cfg.symbols:
+                            if symbol in sells_done:
+                                continue
                             sig = sigs.get(symbol)
+                            if not sig or account.has_pending_buy(symbol):
+                                continue
                             pos = account.positions.get(symbol)
-                            if not (
-                                sig
-                                and pos
-                                and sig.should_sell
-                                and not account.has_pending_buy(symbol)
-                            ):
+                            if not pos or not sig.should_sell:
+                                sells_done.add(symbol)
                                 continue
                             # Skip if position was entered this session (e.g. after restart)
                             entry_dt = datetime.fromisoformat(pos.entry_time)
                             if entry_dt.tzinfo is None:
                                 entry_dt = entry_dt.replace(tzinfo=KST)
                             if entry_dt >= session_start:
+                                sells_done.add(symbol)
                                 continue
-                            await asyncio.to_thread(account.sell, symbol, sig)
-                        sell_checked_for_date = True
+                            sold = await asyncio.to_thread(account.sell, symbol, sig)
+                            if sold or not account.positions.has(symbol):
+                                sells_done.add(symbol)
+                            else:
+                                next_sell_at = time.monotonic() + SELL_RETRY_SEC
 
                     # Collect buy candidates
                     buys = []
@@ -344,11 +356,26 @@ class VBOBot:
             log.warning(f"Equity snapshot failed: {e}")
 
     async def _heartbeat(self) -> None:
-        """Write heartbeat timestamp for Docker healthcheck."""
+        """Write heartbeat timestamp for Docker healthcheck.
+
+        Withheld while an account loop is stuck: pyupbit sends its requests
+        without a timeout, so one hung call freezes that account for good while
+        this task, on its own, would keep reporting a healthy bot.
+        """
         HEARTBEAT_PATH.parent.mkdir(parents=True, exist_ok=True)
         while self.running:
-            with contextlib.suppress(Exception):
-                HEARTBEAT_PATH.write_text(str(time.time()))
+            now = time.monotonic()
+            hung = [name for name, t in self._last_tick.items() if now - t > STALL_SEC]
+            if hung:
+                log.error(f"Trading loop hung for: {hung}")
+                await asyncio.to_thread(
+                    send_telegram_error,
+                    f"Trading loop hung for {', '.join(hung)} — restart the bot",
+                    key="loop:hung",
+                )
+            else:
+                with contextlib.suppress(Exception):
+                    HEARTBEAT_PATH.write_text(str(time.time()))
             await asyncio.sleep(30)
 
     async def _daily_report_scheduler(self) -> None:
@@ -389,13 +416,17 @@ class VBOBot:
                 stored_host, pid_str = stored.split(":", 1)
                 if stored_host == my_hostname:
                     pid = int(pid_str)
-                    alive = True
-                    try:
-                        os.kill(pid, 0)
-                    except ProcessLookupError:
-                        alive = False
-                    except PermissionError:
-                        pass  # process exists but owned by another user
+                    # Our own PID is a leftover: in Docker the bot is always PID 1
+                    # and a restarted container keeps its hostname, so after a hard
+                    # kill the file would otherwise block every restart.
+                    alive = pid != os.getpid()
+                    if alive:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            alive = False
+                        except PermissionError:
+                            pass  # process exists but owned by another user
                     if alive:
                         log.error(f"Another instance is already running (PID {pid}). Exiting.")
                         send_telegram_error(

@@ -201,7 +201,7 @@ class TestUpbitFlowClient:
         signer = MagicMock()
         signer._request_headers.return_value = {"Authorization": "Bearer x"}
         rows = [_done_withdraw("u-w-1", "500000", "2026-11-30T13:33:13+09:00")]
-        with patch("bot.performance.flow_sync.requests.get", return_value=_resp(200, rows)) as get:
+        with patch("bot.upbit_http.requests.get", return_value=_resp(200, rows)) as get:
             out = UpbitFlowClient(signer).get_withdraw_list("KRW")
 
         assert out == rows
@@ -216,7 +216,7 @@ class TestUpbitFlowClient:
     def test_non_200_raises(self) -> None:
         signer = MagicMock()
         with (
-            patch("bot.performance.flow_sync.requests.get", return_value=_resp(403, None)),
+            patch("bot.upbit_http.requests.get", return_value=_resp(403, None)),
             pytest.raises(RuntimeError, match="deposits HTTP 403"),
         ):
             UpbitFlowClient(signer).get_deposit_list("KRW")
@@ -225,7 +225,7 @@ class TestUpbitFlowClient:
         signer = MagicMock()
         with (
             patch(
-                "bot.performance.flow_sync.requests.get",
+                "bot.upbit_http.requests.get",
                 return_value=_resp(200, {"error": {"name": "x"}}),
             ),
             pytest.raises(RuntimeError, match="not a list"),
@@ -239,7 +239,7 @@ class TestUpbitFlowClient:
         ]
         last = [_accepted_deposit("u-last", "1000", "2024-03-15T11:24:53+09:00")]
         with patch(
-            "bot.performance.flow_sync.requests.get",
+            "bot.upbit_http.requests.get",
             side_effect=[_resp(200, full), _resp(200, last)],
         ) as get:
             out = UpbitFlowClient(signer).get_deposit_list("KRW")
@@ -255,7 +255,7 @@ class TestUpbitFlowClient:
         def fake_get(url: str, **kwargs: object) -> MagicMock:
             return _resp(200, rows if url.endswith("/withdraws") else [])
 
-        with patch("bot.performance.flow_sync.requests.get", side_effect=fake_get):
+        with patch("bot.upbit_http.requests.get", side_effect=fake_get):
             added = sync_flows([("sh", UpbitFlowClient(signer))], path=p)
 
         assert added == 1

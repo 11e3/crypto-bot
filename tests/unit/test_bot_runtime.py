@@ -34,6 +34,7 @@ class TestVBOBotRuntime:
         bot.signals = MagicMock()
         bot.running = True
         bot._last_report_date = None
+        bot._last_tick = {}
         return bot
 
     @pytest.mark.asyncio

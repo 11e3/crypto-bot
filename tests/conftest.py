@@ -18,7 +18,7 @@ def no_live_flow_requests() -> Generator[MagicMock, None, None]:
     """
     resp = MagicMock(status_code=200)
     resp.json.return_value = []
-    with patch("bot.performance.flow_sync.requests.get", return_value=resp) as get:
+    with patch("bot.upbit_http.requests.get", return_value=resp) as get:
         yield get
 
 

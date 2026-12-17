@@ -58,6 +58,7 @@ class DailySignals:
         self._signals: dict[str, Signal] = {}
         self._date: str | None = None
         self._next_recalc_at = 0.0
+        self._missing = False  # today's set lacks a configured symbol
         self._lock = Lock()  # guards the cached state (never held across I/O)
         self._recalc_lock = Lock()  # serializes recalcs; late callers wait for the winner
 
@@ -180,7 +181,7 @@ class DailySignals:
 
         missing = [s for s in cfg.symbols if s not in signals]
         if missing:
-            log.warning(f"Signals missing for: {missing} — trading with partial set")
+            log.warning(f"Signals missing for: {missing} — trading the rest, will retry")
 
         log.info(f"Signals calculated: {list(signals.keys())}")
         return signals
@@ -243,12 +244,14 @@ class DailySignals:
         and reporting an empty signal set (which surfaced as "(no signal)" in the
         daily report whenever it landed inside the recalc window).
 
-        `_next_recalc_at` is now purely a failure backoff: it is set only after a
-        recalc fails, so a dead API is not hammered once per loop tick.
+        `_next_recalc_at` is purely a failure backoff: it is set after a recalc
+        fails or comes back without some symbol, so a dead API is not hammered
+        once per loop tick. A partial set is served meanwhile — caching it as
+        final would leave the missing symbol unsold and unbought all day.
         """
         # Fast path: cache is current, or we are inside the post-failure backoff.
         with self._lock:
-            if self._date == self._trading_date():
+            if self._date == self._trading_date() and not self._missing:
                 return
             if time.time() < self._next_recalc_at:
                 return
@@ -266,7 +269,7 @@ class DailySignals:
             # would then fail closed on the mismatch.
             trading_date = self._trading_date()
             with self._lock:
-                if self._date == trading_date:
+                if self._date == trading_date and not self._missing:
                     return  # winner already refreshed while we waited
                 if time.time() < self._next_recalc_at:
                     return  # winner failed; respect its backoff
@@ -275,10 +278,17 @@ class DailySignals:
             new_signals = self._calculate(trading_date)
 
             with self._lock:
+                same_day = self._date == trading_date
                 if new_signals:
-                    self._signals = new_signals
+                    self._signals = {**self._signals, **new_signals} if same_day else new_signals
                     self._date = trading_date
-                    self._next_recalc_at = 0.0
+                    self._missing = any(s not in self._signals for s in get_config().symbols)
+                    self._next_recalc_at = (
+                        time.time() + self.RECALC_RETRY_SEC if self._missing else 0.0
+                    )
+                elif same_day:
+                    # Filling in a missing symbol failed; the rest is still today's.
+                    self._next_recalc_at = time.time() + self.RECALC_RETRY_SEC
                 else:
                     # Fail-closed: never serve stale signals across trading dates.
                     self._signals = {}

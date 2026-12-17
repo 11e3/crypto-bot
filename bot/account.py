@@ -4,7 +4,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import pyupbit
 
@@ -13,6 +13,7 @@ from .config import get_config, order_limiter
 from .logger import Trade, TradeLogger
 from .market import Signal, get_price
 from .tracker import PositionTracker
+from .upbit_http import signed_get
 from .utils import send_telegram, send_telegram_error
 
 log = logging.getLogger("vbo")
@@ -143,7 +144,10 @@ class Account:
                 continue
             if not isinstance(fallback_price, (int, float)):
                 continue
-            fill = self._get_fill(uuid, float(fallback_price))
+            # An empty uuid marks an order whose reply was lost: only the balance
+            # can tell whether it filled.
+            fallback = float(fallback_price)
+            fill = self._get_fill(uuid, fallback) if uuid else Fill(fallback, 0.0, 0.0)
             fill_price, fill_qty, fill_fee = fill.price, fill.qty, fill.fee
             measured = fill.measured
             if fill_qty <= 0:
@@ -156,9 +160,8 @@ class Account:
                 pending_age = (
                     now - float(created_at) if isinstance(created_at, (int, float)) else 0.0
                 )
-                if (
-                    pending_age >= self.PENDING_BUY_TIMEOUT_SEC
-                    or self._is_order_closed_without_fill(uuid)
+                if pending_age >= self.PENDING_BUY_TIMEOUT_SEC or (
+                    uuid and self._is_order_closed_without_fill(uuid)
                 ):
                     self._pending_buys.pop(symbol, None)
                     self._clear_buy_block(symbol)
@@ -217,7 +220,7 @@ class Account:
         """Return True when order is terminal and has no executed quantity."""
         try:
             order_limiter.wait()
-            info = self._api.get_order(uuid)
+            info = self._fetch_order(uuid)
         except Exception as e:
             log.warning(f"[{self.name}] Order status check failed for {uuid}: {e}")
             return False
@@ -257,11 +260,19 @@ class Account:
         try:
             order_limiter.wait()
             bal = self._api.get_balance(currency)
-            return float(bal) if bal is not None else 0.0
+            if bal is None:
+                # pyupbit swallows every API error and returns None; a currency
+                # that is simply not held comes back as 0.
+                raise RuntimeError("no answer from Upbit")
+            return float(bal)
         except Exception as e:
             if log_error:
                 log.error(f"[{self.name}] Balance error ({currency}): {e}")
             return None
+
+    def _fetch_order(self, uuid: str) -> Any:
+        """Read one order. Not `pyupbit.get_order`: Upbit rejects how it sends the query."""
+        return signed_get(self._api, "order", {"uuid": uuid})
 
     def _get_fill(self, uuid: str, fallback: float) -> Fill:
         """Get fill price, quantity, and paid fee from a terminal order.
@@ -277,7 +288,7 @@ class Account:
         """
         try:
             order_limiter.wait()
-            info = self._api.get_order(uuid)
+            info = self._fetch_order(uuid)
             if info and info.get("state") in ("done", "cancel"):
                 paid_fee = float(info.get("paid_fee", 0) or 0)
                 trades = info.get("trades", [])
@@ -343,6 +354,10 @@ class Account:
             if not price:
                 return False
             pre_qty = self._get_balance_value(symbol, log_error=False)
+            if pre_qty is None:
+                # Without a baseline a lost order reply could not be told from a
+                # rejection, so do not order while the account is unreadable.
+                return False
 
             # Late entry check: only reject if price is too far ABOVE target
             diff = (price / target - 1) * 100
@@ -353,38 +368,45 @@ class Account:
                 return False
 
             order_limiter.wait()
-            result = self._api.buy_market_order(ticker, amount)
-            if not result:
-                return False
+            try:
+                result = self._api.buy_market_order(ticker, amount)
+            except Exception as e:
+                log.error(f"[{self.name}] Buy order for {symbol} raised: {e}")
+                result = None
 
-            order_uuid = result.get("uuid") if isinstance(result, dict) else None
-            if not isinstance(order_uuid, str) or not order_uuid:
-                log.error(f"[{self.name}] Buy order for {symbol} returned no uuid")
-                send_telegram_error(
-                    f"[{self.name}] Buy order missing uuid {symbol}",
-                    key=f"{self.name}:buy-uuid:{symbol}",
-                )
-                self._set_buy_block(symbol)
-                return False
+            # No uuid means rejected, or accepted with the reply lost — pyupbit
+            # returns None for both. The balance below decides; ordering again on
+            # the next tick could buy twice.
+            raw_uuid = result.get("uuid") if isinstance(result, dict) else None
+            order_uuid = raw_uuid if isinstance(raw_uuid, str) else ""
 
-            time.sleep(0.5)
-            fill = self._get_fill(order_uuid, price)
-            for _ in range(2):
+            fill = Fill(price, 0.0, 0.0)
+            for _ in range(3):
+                time.sleep(0.5)
+                if order_uuid:
+                    fill = self._get_fill(order_uuid, price)
                 if fill.qty > 0:
                     break
-                time.sleep(0.5)
-                fill = self._get_fill(order_uuid, price)
             fill_price, fill_qty, fill_fee = fill.price, fill.qty, fill.fee
             measured = fill.measured
             if fill_qty <= 0:
                 post_qty = self._get_balance_value(symbol, log_error=False)
-                if pre_qty is not None and post_qty is not None:
+                if post_qty is not None:
                     delta_qty = max(0.0, post_qty - pre_qty)
                     fill_qty = delta_qty
                     # Derived from the KRW spent, so fee-inclusive — fine for the
                     # position's cost basis, too coarse to call it a measurement.
                     fill_price = amount / fill_qty if fill_qty else price
                     measured = False
+                    if fill_qty <= 0 and not order_uuid:
+                        log.error(f"[{self.name}] Buy order for {symbol} was not accepted")
+                        send_telegram_error(
+                            f"[{self.name}] Buy order not accepted {symbol}; "
+                            f"pausing {self.BUY_RETRY_COOLDOWN_SEC / 60:.0f} min",
+                            key=f"{self.name}:buy-rejected:{symbol}",
+                        )
+                        self._set_buy_block(symbol)
+                        return False
 
             if fill_qty <= 0:
                 self._pending_buys[symbol] = {
@@ -527,6 +549,12 @@ class Account:
             order_limiter.wait()
             result = self._api.sell_market_order(ticker, qty)
             if not result:
+                # Rejected, or the reply was lost. The caller retries, and the
+                # retry sells whatever balance is then left, so it cannot double.
+                send_telegram_error(
+                    f"[{self.name}] Sell order not accepted {symbol}; will retry",
+                    key=f"{self.name}:sell-rejected:{symbol}",
+                )
                 return False
 
             order_uuid = result.get("uuid") if isinstance(result, dict) else None

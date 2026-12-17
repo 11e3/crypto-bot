@@ -14,6 +14,7 @@ try:
 
     from bot import load_env
     from bot.logger import Trade, TradeLogger
+    from bot.upbit_http import signed_get
 except ImportError as e:
     print(f"Import error: {e}")
     sys.exit(1)
@@ -62,7 +63,7 @@ def _log_manual_sell(
     fill_price, fill_qty, fill_fee = fallback_price, fallback_qty, 0.0
     try:
         _time.sleep(0.5)
-        info = api.get_order(order_uuid)
+        info = signed_get(api, "order", {"uuid": order_uuid})
         if isinstance(info, dict) and info.get("state") in ("done", "cancel"):
             paid_fee = float(info.get("paid_fee", 0) or 0)
             trades = info.get("trades", [])

@@ -25,6 +25,7 @@ class TestAccount:
         account._pending_buys = {}
         account._state_path = Path("logs/test/runtime_state.json")
         account._save_runtime_state = MagicMock()
+        account._fetch_order = MagicMock()
         return account
 
     def test_balance_returns_float(self) -> None:
@@ -325,7 +326,7 @@ class TestAccount:
 
     def test_get_fill_uses_trade_list_when_done(self) -> None:
         account = self._make_account()
-        account._api.get_order.return_value = {
+        account._fetch_order.return_value = {
             "state": "done",
             "trades": [{"funds": "10000", "volume": "0.2"}],
         }
@@ -340,7 +341,7 @@ class TestAccount:
         """Upbit's `price` is the KRW order amount on a market buy, not a unit price."""
         account = self._make_account()
         # Order must be terminal (done/cancel) to return fill data
-        account._api.get_order.return_value = {
+        account._fetch_order.return_value = {
             "state": "done",
             "price": "5000",  # KRW spent, not a per-coin price
             "executed_volume": "0.1",
@@ -355,7 +356,7 @@ class TestAccount:
     def test_get_fill_returns_fallback_for_non_terminal_order(self) -> None:
         account = self._make_account()
         # Non-terminal order should not return partial fill data
-        account._api.get_order.return_value = {
+        account._fetch_order.return_value = {
             "state": "wait",
             "price": "51000",
             "executed_volume": "0.05",
@@ -369,7 +370,7 @@ class TestAccount:
 
     def test_get_fill_returns_fallback_on_error(self) -> None:
         account = self._make_account()
-        account._api.get_order.side_effect = RuntimeError("boom")
+        account._fetch_order.side_effect = RuntimeError("boom")
 
         fill = account._get_fill("uuid", 50000.0)
 

@@ -27,10 +27,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Protocol
 
-import requests
-
+from ..upbit_http import SignsRequests, signed_get
 from .equity import DEFAULT_FLOWS_PATH, Flow, merge_flows
 
 log = logging.getLogger("vbo")
@@ -42,10 +41,8 @@ log = logging.getLogger("vbo")
 _TERMINAL_STATE = {"deposit": "ACCEPTED", "withdraw": "DONE"}
 
 
-_API_BASE = "https://api.upbit.com/v1"
 _PAGE_LIMIT = 100
 _MAX_PAGES = 20
-_TIMEOUT_SEC = 10
 
 
 class FlowSyncError(RuntimeError):
@@ -61,10 +58,6 @@ class FlowSyncError(RuntimeError):
         self.added = added
 
 
-class _SignsRequests(Protocol):
-    def _request_headers(self, query: Any = None) -> dict: ...
-
-
 class UpbitFlowClient:
     """Reads deposit / withdraw lists with the query in the URL.
 
@@ -72,22 +65,14 @@ class UpbitFlowClient:
     non-200 or non-list answer instead of returning None.
     """
 
-    def __init__(self, api: _SignsRequests) -> None:
+    def __init__(self, api: SignsRequests) -> None:
         self._api = api
 
     def _list(self, resource: str, currency: str) -> list[dict]:
         out: list[dict] = []
         for page in range(1, _MAX_PAGES + 1):
             query: dict[str, str | int] = {"currency": currency, "limit": _PAGE_LIMIT, "page": page}
-            resp = requests.get(
-                f"{_API_BASE}/{resource}",
-                headers=self._api._request_headers(query),
-                params=query,
-                timeout=_TIMEOUT_SEC,
-            )
-            if resp.status_code != 200:
-                raise RuntimeError(f"{resource} HTTP {resp.status_code}")
-            rows = resp.json()
+            rows = signed_get(self._api, resource, query)
             if not isinstance(rows, list):
                 raise RuntimeError(f"{resource} returned {type(rows).__name__}, not a list")
             out.extend(rows)
