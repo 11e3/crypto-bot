@@ -54,10 +54,13 @@ jobs:
   deploy:
     name: Deploy to bot host
     runs-on: ubuntu-latest
-    # workflow_dispatch has no upstream run to inspect, so allow it through
+    # workflow_dispatch has no upstream run to inspect, so allow it through.
+    # `branches: [main]` above matches the *head* branch, which a fork's PR can
+    # also call main, so require the CI run to come from a push to this repo.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success'
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
     environment: production # add required reviewers here for a manual gate
 
     steps:
