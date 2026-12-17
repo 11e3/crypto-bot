@@ -57,7 +57,7 @@ Core logic lives in [bot/market.py](bot/market.py) and [bot/bot.py](bot/bot.py).
 | Buy trigger | Current price `>= target_price` |
 | Late entry guard | Reject buy if price is more than `+LATE_ENTRY_PCT` above target (asymmetric: below-target buys still execute at target breach) |
 | Exit signal | Previous day coin close `<= EMA(MA_SHORT)` → sell at 09:00 KST opening |
-| Opening sell timing | Runs **exactly once per trading day** when daily signals first arrive; positions entered during the current session are never sold intra-day |
+| Opening sell timing | Settled **once per symbol per trading day** when its daily signal first arrives; a sell that fails is retried every 30 s; positions entered during the current session are never sold intra-day |
 | Re-entry | Allowed within the same day if signal still buys and price breaks the target again after the morning sell |
 | Capital allocation | `equity / len(SYMBOLS)`; per order amount = `min(alloc, cash * 0.99)`; cash refreshed between buys |
 
@@ -81,12 +81,13 @@ Per-account loop (1 s default interval):
 
 1. Reconcile any unresolved pending buys (recover fills the exchange didn't ACK in time)
 2. Fetch / recalculate daily signals (fail-closed if stale across trading-day rollover)
-3. **Opening sell** — once per session, at 09:00 KST when signals first land
+3. **Opening sell** — once per symbol per session, at 09:00 KST when signals first land (retried until it goes through)
 4. Collect buy candidates and execute sized market buys
 
 Background tasks:
 
-- **Heartbeat** every 30 s → `logs/.heartbeat` (Docker healthcheck reads it)
+- **Heartbeat** every 30 s → `logs/.heartbeat` (Docker healthcheck reads it);
+  withheld, with a Telegram alert, while any account loop has been stuck for 5 min
 - **Daily report scheduler** sends one Telegram report per trading day, at or
   after 09:00 KST (keyed on the trading date, so a delayed tick still reports),
   and triggers the equity snapshot + Upbit flow sync used by the Twitter
@@ -243,8 +244,9 @@ reference_price, slippage_pct, slippage_krw, is_live, notes
 ## Operational Reliability
 
 - **Single-instance guard**: PID file scoped by hostname so a stale file from
-  a dead container is auto-replaced, but two live containers on the same host
-  refuse to both start.
+  a dead container is auto-replaced. It stops a second process on the same
+  host or in the same container; it does **not** stop a second *container*,
+  which has its own hostname — never run two against the same accounts.
 - **Separate rate limits** for order vs. quotation endpoints.
 - **Exponential backoff** on transient API failures.
 - **Fail-closed signals**: across a 09:00 KST trading-day rollover, the bot
@@ -253,6 +255,10 @@ reference_price, slippage_pct, slippage_krw, is_live, notes
   and receive its result, instead of seeing an empty set. That wait is capped
   (`RECALC_WAIT_SEC`) because pyupbit issues its HTTP requests without a
   timeout — a hung request must not wedge every account loop.
+- **Partial signals**: if one symbol's candles can't be fetched, the others trade
+  and the missing one is retried every 30 s.
+- **Lost order replies**: a buy that returns no answer is settled from the balance
+  change before anything else is ordered, so a timeout cannot buy twice.
 - **Candle freshness check**: at 09:00:00 Upbit may not have opened the new
   daily candle yet, and the previous row's `open` would become the whole day's
   breakout target — cached, so with no second chance. Signals are recomputed
@@ -287,7 +293,7 @@ reference_price, slippage_pct, slippage_krw, is_live, notes
 
 ```bash
 pip install -e ".[dev]"
-pytest                       # 202 tests collected
+pytest
 ruff check . && ruff format --check .
 mypy bot --ignore-missing-imports
 ```
@@ -359,7 +365,7 @@ Both CSVs are auto-written by the bot's daily report:
 
 - Equity via `append_snapshot()` — idempotent per UTC day.
 - Flows via `sync_flows()` — pulls Upbit `/v1/deposits` + `/v1/withdraws`,
-  dedupes by Upbit's UUID, ACCEPTED KRW entries only. Sign convention:
+  dedupes by Upbit's UUID, settled KRW entries only (deposits `ACCEPTED`, withdrawals `DONE`). Sign convention:
   deposit `flow_krw = +(amount − fee)`, withdraw `flow_krw = −(amount + fee)`.
 
 By default the snapshot sums equity across all configured accounts. Set
@@ -446,6 +452,7 @@ crypto-bot/
 │   ├── market.py                   # price fetch + DailySignals (VBO calc)
 │   ├── slippage.py                 # fill-vs-quote measurement + CSV aggregation
 │   ├── tracker.py                  # PositionTracker — bot-managed positions only
+│   ├── upbit_http.py               # signed GETs pyupbit sends in a form Upbit rejects
 │   ├── utils.py                    # Telegram send, batching, error throttle
 │   └── performance/                # Twitter track-record pipeline
 │       ├── equity.py               # CSV history + flows loader/writer (atomic)

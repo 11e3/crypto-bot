@@ -56,7 +56,7 @@ Upbit 금액가중수익률 기준 실계좌 성과입니다.
 | Buy trigger | 현재가 `>= target_price` |
 | Late entry 보호 | 현재가가 목표가보다 `+LATE_ENTRY_PCT`% **초과**해서 위에 있을 때만 매수 거부 (목표가 아래에서 돌파 시는 정상 체결) |
 | Exit signal | 전일 코인 종가 `<= EMA(MA_SHORT)` → 다음 09:00 KST 개장 시점에 청산 |
-| Opening sell 타이밍 | 거래일 시그널이 처음 도착할 때 **하루에 정확히 한 번**만 실행. 같은 세션 안에서 신규 진입한 포지션은 당일 청산하지 않음 |
+| Opening sell 타이밍 | 종목별 시그널이 처음 도착할 때 **하루에 한 번** 처리. 매도가 실패하면 30초마다 재시도. 같은 세션 안에서 신규 진입한 포지션은 당일 청산하지 않음 |
 | Re-entry | 아침 매도 후 시그널이 여전히 buy이고 가격이 다시 target을 돌파하면 같은 날 재진입 허용 |
 | 자금 배분 | `equity / len(SYMBOLS)`; 주문당 `min(alloc, cash * 0.99)`; 매수 사이마다 cash 재조회 |
 
@@ -84,7 +84,8 @@ Upbit 금액가중수익률 기준 실계좌 성과입니다.
 
 백그라운드:
 
-- **Heartbeat**: 30초마다 `logs/.heartbeat` 갱신 (Docker healthcheck용)
+- **Heartbeat**: 30초마다 `logs/.heartbeat` 갱신 (Docker healthcheck용).
+  계좌 루프가 5분 넘게 멈추면 갱신을 중단하고 Telegram으로 알림
 - **데일리 리포트 스케줄러**: 거래일당 1회, 09:00 KST 이후 Telegram 리포트
   전송 (거래일 기준이라 틱이 밀려도 누락되지 않음) + Twitter 파이프라인용
   equity 스냅샷 + Upbit 자금흐름 동기화 트리거. 시그널이 아직 없으면
@@ -237,8 +238,13 @@ reference_price, slippage_pct, slippage_krw, is_live, notes
 ## 운영 안정성 포인트
 
 - **단일 인스턴스 가드**: PID 파일이 호스트별로 스코프됨. 죽은 컨테이너의
-  잔존 PID는 자동 교체되지만, 같은 호스트에 두 라이브 인스턴스가 동시
-  실행되는 것은 차단.
+  잔존 PID는 자동 교체. 같은 호스트나 같은 컨테이너의 두 번째 프로세스는
+  막지만, 호스트명이 다른 **두 번째 컨테이너는 막지 못하므로** 같은 계좌로
+  컨테이너를 두 개 띄우지 마세요.
+- **부분 시그널**: 한 종목의 캔들 조회가 실패하면 나머지는 매매하고, 빠진
+  종목은 30초마다 재시도.
+- **주문 응답 유실**: 매수 응답이 없으면 잔고 변화로 체결 여부를 먼저 확인.
+  타임아웃 때문에 두 번 사는 일을 방지.
 - **rate limit 분리**: 주문 vs. 시세 엔드포인트 별도 제한.
 - **API 실패 시 exponential backoff retry**.
 - **시그널 fail-closed**: 09:00 KST 거래일 롤오버에서 재계산 실패하면 stale
@@ -273,7 +279,7 @@ reference_price, slippage_pct, slippage_krw, is_live, notes
 
 ```bash
 pip install -e ".[dev]"
-pytest                       # 202개 테스트 수집
+pytest
 ruff check . && ruff format --check .
 mypy bot --ignore-missing-imports
 ```
@@ -344,7 +350,7 @@ date,flow_krw,note,upbit_uuid
 
 - equity: `append_snapshot()` — UTC 같은 날에 대해 idempotent.
 - flows: `sync_flows()` — Upbit `/v1/deposits` + `/v1/withdraws` 폴링,
-  Upbit UUID로 dedupe, ACCEPTED KRW 항목만. 부호 규칙: 입금
+  Upbit UUID로 dedupe, 완료된 KRW 항목만 (입금 `ACCEPTED`, 출금 `DONE`). 부호 규칙: 입금
   `flow_krw = +(amount − fee)`, 출금 `flow_krw = −(amount + fee)`.
 
 기본은 설정된 모든 계좌 equity 합계를 스냅샷합니다. `.env`에
@@ -427,6 +433,7 @@ crypto-bot/
 │   ├── bot.py                      # 멀티 계좌 루프, 스케줄러, PID 가드
 │   ├── config.py                   # env 로더, Config, rate limiter, JSON 로거
 │   ├── logger.py                   # 풍부한 Trade dataclass + 회전 가능 CSV writer
+│   ├── upbit_http.py               # 업비트가 거부하는 pyupbit 방식 대신 쓰는 서명 GET
 │   ├── market.py                   # 가격 조회 + DailySignals (VBO 계산)
 │   ├── slippage.py                 # 체결가 vs 조회가 측정 + CSV 집계
 │   ├── tracker.py                  # PositionTracker — 봇 관리 포지션만
